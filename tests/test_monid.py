@@ -225,6 +225,21 @@ class Bell(unittest.TestCase):
         self.assertEqual(c.call(PAID, {"body": {"q": "a"}}).output, {"x": 1})   # saved replies still read
 
 
+    def test_a_call_that_waited_for_an_answer_past_the_bell_is_not_sent(self):
+        clock = [0]
+
+        def slow_answer(question):
+            clock[0] = 10                                # the bell rings while the user answers
+            return "Approve"
+        fake = FakeMonid()
+        c = client(fake, ask=slow_answer, bell=10, now=lambda: clock[0])
+        for _ in range(20):
+            c.stops.count(PAID, 0)
+        with self.assertRaises(NoCall):
+            c.call(PAID, {"body": {}})
+        self.assertEqual((fake.sent, c.budget.held), ([], 0))
+
+
 class CallTypeStop(unittest.TestCase):
     def stops(self, **answer):
         ask = answers(**answer)

@@ -1,5 +1,7 @@
 """One command runs steps 1-11:
-python -m wpe3 run --investors FILE --budget N --bell ISO --out DIR"""
+python -m wpe3 run --investors FILE --budget N --bell ISO --out DIR
+The saved replies are kept in DIR/calls; --calls names another folder, so that runs with
+different --out folders reuse the same saved replies."""
 import argparse
 import json
 import os
@@ -56,7 +58,7 @@ def step_7_queries(ask, say):
 
 
 def run(investors_file, budget, bell, out, ask=ask_on_terminal, transport=https_transport,
-        now=time.time, say=print, sleep=time.sleep):
+        now=time.time, say=print, sleep=time.sleep, calls=None):
     """Steps 1-11. Returns the path of the final file, or None when the run stopped."""
     os.makedirs(out, exist_ok=True)
     investors, refused = load_investors(investors_file)                       # step 1
@@ -68,7 +70,7 @@ def run(investors_file, budget, bell, out, ask=ask_on_terminal, transport=https_
     queries = step_7_queries(ask, say)
     if not queries:
         return None
-    store = Store(os.path.join(out, "calls"))
+    store = Store(calls or os.path.join(out, "calls"))
     signed = ask("%d investors, %d refused. %d saved replies found in %s. Budget $%.2f is the cap "
                  "for this run (going over by $5 or less is fine). Bell: %s. Sign? (yes/no)"
                  % (len(investors), len(refused), len(store.keys()), store.folder, budget,
@@ -131,10 +133,11 @@ def main(argv=None):
     command.add_argument("--budget", required=True, type=float)
     command.add_argument("--bell", required=True, type=bell_time)
     command.add_argument("--out", required=True)
+    command.add_argument("--calls")
     args = parser.parse_args(argv)
     if not os.environ.get("MONID_API_KEY"):
         sys.exit("MONID_API_KEY is not set.")
-    run(args.investors, args.budget, args.bell, args.out)
+    run(args.investors, args.budget, args.bell, args.out, calls=args.calls)
 
 
 if __name__ == "__main__":

@@ -297,6 +297,9 @@ class Client:
         if not self.stops.allow(tool):
             raise NoCall("call type stopped")
         held = self.budget.hold(tool)
+        if self.now() >= self.bell:               # the bell rang while this call waited
+            self.budget.settle(tool, held)
+            raise NoCall("bell: no new calls")
         self.store.mark_sent(key)
         try:
             reply = self.transport(tool.provider, tool.endpoint, tool_input)

@@ -317,6 +317,20 @@ class Run(unittest.TestCase):
         self.assertEqual({r[2] for r in self.sheet(path)}, {"Marc Chodorow", "Jane Doe", "Alan Turing"})
         self.assertIn("Spent $0.00 of $10.00", self.ask.asked[-1])
 
+    def test_saved_replies_in_their_own_folder_are_reused_under_a_new_out_folder(self):
+        calls = tempfile.mkdtemp()
+        run = lambda fake: cli.run(self.investors, 10, 100, tempfile.mkdtemp(), ask=answers(**YES), transport=fake,
+                                   now=lambda: 0, say=self.said.append, sleep=lambda s: None, calls=calls)
+        run(FakeMonid(routes()))
+        second = FakeMonid(routes())
+        self.assertEqual(len(self.sheet(run(second))), 3)
+        self.assertEqual(second.sent, [])
+
+    def test_the_command_line(self):
+        with self.assertRaises(SystemExit):
+            cli.main(["run", "--investors", self.investors, "--budget", "5", "--bell", "2026-12-08T16:00:00", "--out", self.out])
+        self.assertEqual(cli.bell_time("2026-12-08T16:00:00+00:00"), cli.bell_time("2026-12-08T17:00:00+01:00"))
+
     def test_after_the_bell_no_new_calls(self):
         fake = FakeMonid(routes())
         path = self.run_engine(fake, bell=100, now=lambda: 100)
