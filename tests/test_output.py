@@ -22,8 +22,10 @@ class Step9TwoAgentChecks(unittest.TestCase):
         self.out = tempfile.mkdtemp()
         self.agent = FakeAgents(**removes)
         tasks = AgentTasks(self.out, lambda line: None, lambda s: None, self.agent)
-        kept, removed = output.final_check(people, tasks, Store(tempfile.mkdtemp()))
-        return [p["name"] for p in kept], {p["name"]: p["removed"] for p in removed}
+        store = Store(tempfile.mkdtemp())
+        store.save("k1", None, None, {"output": {"snippet": "Paul Kudlow and Jane Doe wrote Paper X"}})
+        self.kept, removed = output.final_check(people, tasks, store)
+        return [p["name"] for p in self.kept], {p["name"]: p["removed"] for p in removed}
 
     def test_both_checks_see_every_row_with_its_link_and_reply_files(self):
         self.check([person(), person("John Roe", link="", link_from="")])
@@ -37,12 +39,43 @@ class Step9TwoAgentChecks(unittest.TestCase):
     def test_a_row_both_checks_keep_is_kept(self):
         self.assertEqual(self.check([person()]), (["Jane Doe"], {}))
 
-    def test_a_row_is_removed_per_either_checks_verdict_with_its_reason(self):
-        kept, removed = self.check([person(), person("John Roe"), person("Ann Lee")],
-                                   check1={"John Roe": "a namesake's link"}, check2={"Ann Lee": "duplicate"})
+    def test_a_row_both_checks_fail_is_dropped_with_no_deep_check(self):
+        kept, removed = self.check([person(), person("John Roe")],
+                                   check1={"John Roe": "a namesake's link"}, check2={"John Roe": "no tie"})
         self.assertEqual(kept, ["Jane Doe"])
-        self.assertEqual(removed, {"John Roe": "final check (agents), check 1: a namesake's link",
-                                   "Ann Lee": "final check (agents), check 2: duplicate"})
+        self.assertEqual(removed, {"John Roe": "final check (agents), check 1: a namesake's link; check 2: no tie"})
+        self.assertNotIn("step9_deep_check", self.agent.items)
+
+    def test_a_row_only_one_check_fails_goes_to_the_deep_check_in_one_batch(self):
+        people = [person()] + [person("Person %s" % c) for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"]
+        fails = {p["name"]: "unsure" for p in people[1:]}
+        self.check(people, check2=fails, deep={name: ("KEEP", "Paul Kudlow and Jane Doe") for name in fails})
+        folder = os.path.join(self.out, "agent_tasks", "step9_deep_check")
+        self.assertEqual(len(os.listdir(folder)), 2)                 # one batch and its verdict file
+        items = self.agent.items["step9_deep_check"]
+        self.assertEqual(len(items), 26)
+        self.assertEqual((items[0]["failed_check"], items[0]["reply_files"][0][-7:]), ("check 2: unsure", "k1.json"))
+
+    def test_the_deep_check_decides_drop_row_remove_link_or_keep(self):
+        quote = "Paul Kudlow and Jane Doe wrote Paper X"
+        kept, removed = self.check(
+            [person(), person("John Roe"), person("Ann Lee"), person("Bob Poe")],
+            check1={"John Roe": "no tie", "Ann Lee": "wrong link"}, check2={"Bob Poe": "duplicate"},
+            deep={"John Roe": ("DROP_ROW", quote), "Ann Lee": ("REMOVE_LINK", quote), "Bob Poe": ("KEEP", quote)})
+        self.assertEqual(kept, ["Jane Doe", "Ann Lee", "Bob Poe"])
+        self.assertEqual(removed, {"John Roe": "final check (agents), check 1: no tie; deep check DROP_ROW: " + quote})
+        links = {p["name"]: (p["link"], p["link_from"]) for p in self.kept}
+        self.assertEqual(links["Ann Lee"], ("", ""))                 # the row stays, without its link
+        self.assertEqual(links["Bob Poe"], ("https://www.linkedin.com/in/jane-doe-1", "step 6"))
+
+    def test_a_deep_check_verdict_needs_a_quote_that_is_in_the_raw_files(self):
+        from wpe3.agents import deep_verdict
+        self.check([person()])
+        item = self.agent.items["step9_check1"][0]
+        self.assertTrue(deep_verdict({"verdict": "KEEP", "quote": "paul kudlow and  Jane Doe"}, item))
+        self.assertFalse(deep_verdict({"verdict": "KEEP", "quote": "worked closely together"}, item))
+        self.assertFalse(deep_verdict({"verdict": "KEEP"}, item))
+        self.assertFalse(deep_verdict({"verdict": "remove", "quote": "Paul Kudlow"}, item))
 
     def test_code_removes_no_row_by_itself(self):
         odd = [person("Omega Funds"), person("Paul Kudlow"), person(link="", link_from=""), person()]

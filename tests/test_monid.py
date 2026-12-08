@@ -9,6 +9,7 @@ from tests.fake import FakeMonid, answers
 from wpe3.monid import (Budget, Client, Monid, NoCall, OldCalls, RateLimited, Refused, Stops, Store, Tool,
                         call_key, charge_of)
 
+SLEPT = []
 PAID = Tool("apify", "/paid", 1.0)
 FREE = Tool("litescrape", "/free", 0.5)
 
@@ -23,7 +24,7 @@ class Sends:
 def client(fake, budget=100, ask=None, bell=10, now=lambda: 0, folder=None, old=None):
     store = Store(folder or tempfile.mkdtemp(), old)
     monid = fake if hasattr(fake, "send") else Sends(fake)
-    return Client(store, Budget(budget), Stops(ask or answers()), bell, monid, now)
+    return Client(store, Budget(budget), Stops(ask or answers()), bell, monid, now, sleep=SLEPT.append)
 
 
 class SavedReplies(unittest.TestCase):
@@ -54,12 +55,7 @@ class SavedReplies(unittest.TestCase):
 
     def out_with_no_reply(self, folder):
         """A call that went out, got its run id, and never got its reply."""
-        class Lost:
-            def send(self, provider, endpoint, tool_input, on_run):
-                on_run("run-7")
-                raise TimeoutError()
-        with self.assertRaises(NoCall):
-            client(Lost(), folder=folder).call(PAID, {"body": {}})
+        Store(folder).mark_sent(call_key(PAID, {"body": {}}), "run-7")
 
     def test_no_saved_reply_and_the_run_was_charged_its_reply_is_used(self):
         folder = tempfile.mkdtemp()
@@ -72,33 +68,93 @@ class SavedReplies(unittest.TestCase):
         self.assertEqual((fake.asked_records, fake.sent, c.budget.spent), (["run-7"], [], 0))
         self.assertEqual(client(FakeMonid(), folder=folder).call(PAID, {"body": {}}).output, {"x": 1})
 
-    def test_no_saved_reply_and_the_run_was_not_charged_it_is_sent_again(self):
+    def test_a_finished_run_with_no_charge_gives_its_reply_too(self):
         folder = tempfile.mkdtemp()
         self.out_with_no_reply(folder)
-        fake = FakeMonid([("/paid", "", {"x": 2})],
-                         records={"run-7": {"runId": "run-7", "status": "FAILED", "output": None, "cost": {"value": 0}}})
-        reply = client(fake, folder=folder).call(PAID, {"body": {}})
-        self.assertEqual((reply.output, reply.sent, fake.asked_records, len(fake.sent)), ({"x": 2}, True, ["run-7"], 1))
+        fake = FakeMonid(records={"run-7": {"runId": "run-7", "status": "COMPLETED", "output": {"x": 5},
+                                            "cost": {"value": 0}}})
+        self.assertEqual(client(fake, folder=folder).call(PAID, {"body": {}}).output, {"x": 5})
+        self.assertEqual(fake.sent, [])
 
-    def test_sent_before_with_no_run_id_is_sent_again_logged_and_counted(self):
+    NOT_RUN = {"run-7": {"runId": "run-7", "status": "FAILED", "output": None, "cost": {"value": 0}}}
+
+    def test_a_run_that_was_not_charged_is_never_sent_again_by_the_engine_itself(self):
+        folder = tempfile.mkdtemp()
+        self.out_with_no_reply(folder)
+        fake, ask = FakeMonid([("/paid", "", {"x": 2})], records=self.NOT_RUN), answers()
+        with self.assertRaises(NoCall):
+            client(fake, folder=folder, ask=ask).call(PAID, {"body": {}})
+        self.assertEqual((fake.asked_records, fake.sent), (["run-7"], []))
+        self.assertIn("Monid's record of run run-7 says FAILED and no charge. Type Resend", ask.asked[0])
+
+    def test_only_the_users_resend_sends_it_again(self):
+        folder = tempfile.mkdtemp()
+        self.out_with_no_reply(folder)
+        for answer in ("yes", "resend", "Approve"):
+            fake = FakeMonid([("/paid", "", {"x": 2})], records=self.NOT_RUN)
+            with self.assertRaises(NoCall):
+                client(fake, folder=folder, ask=answers(Resend=answer)).call(PAID, {"body": {}})
+            self.assertEqual(fake.sent, [])
+        logged = []
+        c = client(fake, folder=folder, ask=answers(Resend="Resend"))
+        c.log = lambda event, **facts: logged.append(event)
+        reply = c.call(PAID, {"body": {}})
+        self.assertEqual((reply.output, reply.sent, len(fake.sent), c.resent), ({"x": 2}, True, 1, 1))
+        self.assertEqual(logged, ["sent again on the user's Resend"])
+
+    def test_sent_before_with_no_run_id_waits_for_the_users_resend(self):
         folder = tempfile.mkdtemp()
         with self.assertRaises(NoCall):
             client(lambda provider, endpoint, tool_input: 1 / 0, folder=folder).call(PAID, {"body": {}})
-        logged = []
-        fake = FakeMonid([("/paid", "", {"x": 3})])
-        c = client(fake, folder=folder)
-        c.log = lambda event, **facts: logged.append(event)
-        self.assertEqual(c.call(PAID, {"body": {}}).output, {"x": 3})
-        self.assertEqual((c.sent_again_blind, logged, fake.asked_records),
-                         (1, ["sent before, no run id from Monid, sent again"], []))
+        fake, ask = FakeMonid([("/paid", "", {"x": 3})]), answers()
+        with self.assertRaises(NoCall):                  # the next run: still not sent on its own
+            client(fake, folder=folder, ask=ask).call(PAID, {"body": {}})
+        self.assertEqual((fake.sent, fake.asked_records), ([], []))
+        self.assertIn("Monid gave no run id, so Monid cannot be asked about it", ask.asked[0])
+        c = client(fake, folder=folder, ask=answers(Resend="Resend"))
+        self.assertEqual((c.call(PAID, {"body": {}}).output, len(fake.sent), c.resent), ({"x": 3}, 1, 1))
 
-    def test_when_monid_gives_no_record_the_call_is_not_sent(self):
+    def test_a_call_with_no_reply_is_asked_about_at_once_and_resent_only_on_resend(self):
+        tries = []
+
+        def send(provider, endpoint, tool_input):
+            tries.append(1)
+            if len(tries) == 1:
+                raise OSError("connection lost")
+            return {"runId": "r2", "status": "COMPLETED", "output": {"x": 4}, "cost": {"value": 1.0}}
+        c = client(send, ask=answers(Resend="Resend"))
+        reply = c.call(PAID, {"body": {}})
+        self.assertEqual((reply.output, len(tries), c.resent, c.budget.spent, c.budget.held), ({"x": 4}, 2, 1, 1.0, 0))
+        tries.clear()
+        c = client(send, ask=answers())
+        with self.assertRaises(NoCall):
+            c.call(PAID, {"body": {}})
+        self.assertEqual((len(tries), c.budget.held), (1, 0))
+
+    def test_while_monid_gives_no_record_the_engine_keeps_asking_monid(self):
         folder = tempfile.mkdtemp()
         self.out_with_no_reply(folder)
-        fake = FakeMonid()                               # asking for run-7 fails
-        with self.assertRaises(NoCall):
-            client(fake, folder=folder).call(PAID, {"body": {}})
-        self.assertEqual(fake.sent, [])
+
+        class Slow(FakeMonid):
+            def record(self, run_id):
+                self.asked_records.append(run_id)
+                if len(self.asked_records) < 4:
+                    raise TimeoutError()
+                return {"runId": run_id, "status": "COMPLETED", "output": {"x": 6}, "cost": {"value": 1.0}}
+        fake, ask = Slow(), answers()
+        del SLEPT[:]
+        self.assertEqual(client(fake, folder=folder, ask=ask).call(PAID, {"body": {}}).output, {"x": 6})
+        self.assertEqual(SLEPT, [2, 2, 2])               # a pause before each new ask, never a tight loop
+        self.assertEqual((len(fake.asked_records), len(ask.asked), fake.sent), (4, 3, []))
+        self.assertIn("anything else keeps asking Monid", ask.asked[0])
+
+    def test_the_user_can_stop_the_asking_with_resend(self):
+        folder = tempfile.mkdtemp()
+        self.out_with_no_reply(folder)
+        fake = FakeMonid([("/paid", "", {"x": 7})])      # asking for run-7 fails
+        ask = answers(**{"keeps asking": "Resend", "leaves it unsent": "Resend"})
+        self.assertEqual(client(fake, folder=folder, ask=ask).call(PAID, {"body": {}}).output, {"x": 7})
+        self.assertEqual((fake.asked_records, len(fake.sent), len(ask.asked)), (["run-7"], 1, 2))
 
     def test_a_rate_limited_call_was_not_run_and_is_not_charged(self):
         fake = FakeMonid(rate_limited=[("/paid", "a")], charges={"/paid": 1.0})
@@ -239,8 +295,11 @@ class OldSavedReplies(unittest.TestCase):
     def test_an_8_dec_reply_that_is_not_completed_is_not_reused_monid_is_asked(self):
         fake = FakeMonid([("/paid", "d", {"new": 4})],
                          records={"old-4": {"runId": "old-4", "status": "REFUSED", "output": None, "cost": {"value": 0}}})
-        reply = client(fake, old=OldCalls(self.old)).call(PAID, {"body": {"q": "d"}})
-        self.assertEqual((reply.output, reply.sent, fake.asked_records), ({"new": 4}, True, ["old-4"]))
+        with self.assertRaises(NoCall):                  # Monid says it did not run: the user decides
+            client(fake, old=OldCalls(self.old)).call(PAID, {"body": {"q": "d"}})
+        self.assertEqual((fake.sent, fake.asked_records), ([], ["old-4"]))
+        reply = client(fake, old=OldCalls(self.old), ask=answers(Resend="Resend")).call(PAID, {"body": {"q": "d"}})
+        self.assertEqual((reply.output, reply.sent), ({"new": 4}, True))
 
     def test_a_call_the_8_dec_runs_never_sent_is_sent(self):
         fake = FakeMonid([("/paid", "c", {"new": 3})])
@@ -248,7 +307,8 @@ class OldSavedReplies(unittest.TestCase):
         self.assertEqual((reply.output, reply.sent, fake.asked_records), ({"new": 3}, True, []))
 
     def test_the_8_dec_folder_is_only_read(self):
-        c = client(FakeMonid(), old=OldCalls(self.old))
+        not_run = {"status": "FAILED", "output": None}
+        c = client(FakeMonid(records={"old-2": not_run, "old-4": not_run}), old=OldCalls(self.old))
         for q in "abcd":
             try:
                 c.call(PAID, {"body": {"q": q}})
@@ -313,12 +373,18 @@ class MonidOverHttps(unittest.TestCase):
         record = Monid(request, sleep=lambda s: None).record("r9")
         self.assertEqual((sent, record["output"]), ([("GET", "/v1/runs/r9", None)], 7))
 
-    def test_a_run_that_never_finishes_keeps_its_run_id_for_the_next_run(self):
-        monid = Monid(lambda method, path, payload=None: {"runId": "r1", "status": "RUNNING"}, sleep=lambda s: None)
-        c = client(monid)
-        with self.assertRaises(NoCall):
-            c.call(PAID, {"body": {}})
-        self.assertEqual(c.store.open_run(call_key(PAID, {"body": {}})), "r1")
+    def test_a_run_that_does_not_finish_is_asked_for_again_and_never_sent_twice(self):
+        posts = []
+
+        def request(method, path, payload=None):
+            posts.append(method)
+            done = posts.count("GET") > 700
+            return {"runId": "r1", "status": "COMPLETED" if done else "RUNNING", "output": 9}
+        ask = answers()
+        c = client(Monid(request, sleep=lambda s: None), ask=ask)
+        self.assertEqual(c.call(PAID, {"body": {}}).output, 9)
+        self.assertEqual((posts.count("POST"), len(ask.asked)), (1, 1))
+        self.assertIn("Monid has not given the final record of run r1", ask.asked[0])
 
     def test_the_real_transport_goes_to_api_monid_ai_with_the_key_from_the_environment(self):
         import inspect

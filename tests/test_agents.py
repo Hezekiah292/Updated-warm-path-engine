@@ -107,6 +107,24 @@ class AgentTaskFiles(unittest.TestCase):
         self.assertFalse(agents.name_verdict(dict(keep, quote="they worked together for years"), item))
         self.assertFalse(agents.name_verdict(dict(keep, name="Robert S. McIntyre"), item))
 
+    def test_a_name_an_agent_pulls_from_a_full_reply_needs_its_quote_in_that_reply(self):
+        text = json.dumps({"snippet": "Paul Kudlow co-founded TrendMD with Alan Turing in 2014."})
+        item = {"id": "f1", "kind": "reply", "investor": "Paul Kudlow", "reply_text": text, "reply_file": "none"}
+        alan = {"name": "Alan Turing", "quote": "co-founded TrendMD with Alan Turing", "tie": "cofounder",
+                "company": "TrendMD"}
+        ok = lambda *names: agents.review_verdict({"names": list(names)}, item)
+        self.assertTrue(ok(alan))
+        self.assertTrue(ok())                                                 # the reply names nobody
+        self.assertFalse(ok(dict(alan, quote="they built TrendMD together")))  # a quote that is not there
+        self.assertFalse(ok(dict(alan, name="Alan M. Turing")))               # a name that is not there
+        self.assertFalse(ok(dict(alan, company="Turing Labs")))               # a company that is not there
+        self.assertFalse(ok(dict(alan, tie="friend")))
+        self.assertFalse(ok({"name": "Alan Turing", "tie": "cofounder"}))     # no quote
+        self.assertFalse(agents.review_verdict({"verdict": "keep"}, item))
+
+    def test_a_step_can_be_one_batch(self):
+        self.assertEqual(len(self.tasks().write("step9_deep_check", "do it", items(45), agents=1)), 1)
+
     def test_no_items_means_no_files_and_no_pause(self):
         self.assertEqual(self.tasks().ask("step4_names", "do it", [], agents.name_verdict), {})
         self.assertEqual(self.said, [])

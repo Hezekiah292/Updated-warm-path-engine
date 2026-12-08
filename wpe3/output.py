@@ -13,7 +13,9 @@ DROPPED_COLUMNS = ["Investor", "Name", "Reason"]
 # ---- step 9 ------------------------------------------------------------------------------
 
 def final_check(people, tasks, store):
-    """Two separate agent checks over all rows. A row is removed only per their verdicts.
+    """Two separate agent checks over all rows. A row both checks fail is dropped. A row only
+    one check fails goes to the deep check, one more agent batch: DROP_ROW drops the row,
+    REMOVE_LINK keeps the row without its link, KEEP keeps it. Code removes nothing by itself.
     Returns (kept, removed); each removed row has its reason in "removed"."""
     items = [{"id": "r%d" % i, "investor": p["investor"], "investor_linkedin": p["investor_linkedin"],
               "name": p["name"], "name_as_found": p["found_as"], "link": p["link"],
@@ -23,12 +25,21 @@ def final_check(people, tasks, store):
              for i, p in enumerate(people, 1)]
     waiting = [tasks.write("step9_check%d" % n, agents.FINAL_CHECK % n, items) for n in (1, 2)]
     checks = [tasks.verdicts(w, agents.check_verdict) for w in waiting]
+    failed = {item["id"]: ["check %d: %s" % (n, check[item["id"]]["reason"])
+                           for n, check in enumerate(checks, 1)
+                           if check[item["id"]]["verdict"] == "remove"] for item in items}
+    deep = tasks.ask("step9_deep_check", agents.DEEP_CHECK,
+                     [dict(item, failed_check=failed[item["id"]][0]) for item in items
+                      if len(failed[item["id"]]) == 1], agents.deep_verdict, agents=1)
     kept, removed = [], []
     for item, p in zip(items, people):
-        why = ["check %d: %s" % (n, check[item["id"]]["reason"]) for n, check in enumerate(checks, 1)
-               if check[item["id"]]["verdict"] == "remove"]
-        if why:
-            removed.append(dict(p, removed="final check (agents), " + "; ".join(why)))
+        why, verdict = "; ".join(failed[item["id"]]), deep.get(item["id"])
+        if verdict:
+            why += "; deep check %s: %s" % (verdict["verdict"], verdict["quote"])
+        if len(failed[item["id"]]) == 2 or (verdict and verdict["verdict"] == "DROP_ROW"):
+            removed.append(dict(p, removed="final check (agents), " + why))
+        elif verdict and verdict["verdict"] == "REMOVE_LINK":
+            kept.append(dict(p, link="", link_from="", link_removed=why))
         else:
             kept.append(p)
     return kept, removed

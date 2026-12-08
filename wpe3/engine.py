@@ -16,6 +16,12 @@ DUCKDUCKGO = Tool("litescrape", "/duckduckgo/search", 0.00015)
 APOLLO = Tool("apollo", "/people/match", 0.026)
 SALES_NAVIGATOR = Tool("anyapi", "/linkedin.search_leads", 0.06)
 PERSON_PROFILE = Tool("everyinfra", "/linkedin/person_profile", 0.000778)
+YOUTUBE = Tool("litescrape", "/youtube/search", 0.00015)
+PAGE = Tool("litescrape", "/web/fetch", 0.00015)
+INDUSTRY_SITES = ["pubmed.ncbi.nlm.nih.gov", "pmc.ncbi.nlm.nih.gov", "patents.google.com",
+                  "clinicaltrials.gov", "biospace.com", "fiercebiotech.com", "endpoints.news",
+                  "statnews.com", "podcasts.apple.com", "open.spotify.com", "excedr.com",
+                  "fortune.com", "geekwire.com", "techcrunch.com", "thenextweb.com"]
 
 LINKED_STOP = 30         # 30 linked per investor stops link-finding for that investor
 FEW_WARM_PATHS = 9       # investors with 9 or fewer warm paths get the other sources
@@ -46,6 +52,11 @@ def at_once(jobs):
     return results
 
 
+def together(finds):
+    """Several finds as one: their people, their replies and their pages to read."""
+    return {part: [x for f in finds for x in f[part]] for part in ("people", "replies", "pages")}
+
+
 class Engine:
     def __init__(self, client, store, index, tasks, ask, log, sleep=time.sleep,
                  between_steps=lambda: None):
@@ -55,7 +66,7 @@ class Engine:
         self.no_profile = []                     # investors whose own profile was not found
         self.dropped = []                        # every removed row, with the reason
         self.approved = 0                        # names the user has approved so far
-        self.indexed = set()
+        self.indexed = set()                     # the replies step 5 has read
         self.lock = threading.Lock()
 
     def run(self, rows):
@@ -72,10 +83,10 @@ class Engine:
         found = at_once([lambda inv=inv: self.other_sources(inv, searches[inv["name"]])
                          for inv in few])                                                 # 7
         self.between_steps()
-        new = self.review(few, found, "step8_names")
+        new = self.review(few, found, "step8_names")                                      # 8
         self.between_steps()
         at_once([lambda inv=inv, more=more: self.find_links(inv, more)
-                 for inv, more in zip(few, new)])                                         # 8
+                 for inv, more in zip(few, new)])
         return [p for inv in investors for p in inv["people"]]
 
     # ---- calls ---------------------------------------------------------------------------
@@ -97,12 +108,11 @@ class Engine:
             except NoCall as why:
                 self.log("call not made", investor=inv["name"], tool=tool.endpoint, why=str(why))
                 return None
-            if source:
-                self.raw_file(reply.key)
+            self.raw_file(reply.key)
             return reply
 
     def raw_file(self, key):
-        """Step 5 reads links from the source replies only, never from step 6 replies."""
+        """Step 5 reads links from all the saved replies of this run, whoever they were asked for."""
         with self.lock:
             new = key not in self.indexed
             self.indexed.add(key)
@@ -126,7 +136,7 @@ class Engine:
             self.log("no profile", investor=inv["name"])
             with self.lock:
                 self.no_profile.append(inv["name"])
-            return []
+            return together([])
         found = []
         for rec in people.recommendations(profile):
             p = self.person(inv, rec["name"], reply.key, rec["around"])
@@ -135,9 +145,8 @@ class Engine:
                 p.update(link=rec["link"], link_from="recommendation")
             found.append(p)
         self.counted(HARVEST, reply, 1 + len(found), self.repeats(inv, found))
-        entry_people = at_once([lambda e=e: self.entry_people(inv, e)
-                                for e in people.entries(profile)])
-        return found + [p for group in entry_people for p in group]
+        searched = at_once([lambda e=e: self.entry_people(inv, e) for e in people.entries(profile)])
+        return together([{"people": found, "replies": [], "pages": []}] + searched)
 
     def own_profile(self, inv):
         """Step 2: anyapi /linkedin.profile, then harvestapi by name with company filter."""
@@ -166,14 +175,15 @@ class Engine:
                     (AI_OVERVIEW, {"body": {"prompt": title + " " + name}}),
                     (AI_MODE, {"queryParams": {"q": question}}),
                     (DUCKDUCKGO, {"queryParams": {"q": title, "m": 20}})]
-        groups = at_once([lambda s=s: self.listed_people(inv, s[0], s[1], entry) for s in searches])
-        return [p for group in groups for p in group]
+        return together(at_once([lambda s=s: self.search(inv, s[0], s[1], entry) for s in searches]))
 
-    def listed_people(self, inv, tool, tool_input, entry=None):
-        """One search; the people in its author, inventor and team lists and "co-founded with"."""
+    def search(self, inv, tool, tool_input, entry=None):
+        """One search or page read. Its find: the people code reads from the reply's author,
+        inventor and team lists and "co-founded with"; the reply itself, whose full text goes
+        to the name-review agents; and the links of its hits that name the investor."""
         reply = self.call(inv, tool, tool_input)
         if not reply:
-            return []
+            return together([])
         found = []
         for hit in people.listed_names(reply.output, inv["name"]):
             p = self.person(inv, hit["found"], reply.key, hit["around"])
@@ -183,7 +193,8 @@ class Engine:
             else:
                 self.drop(p, why_not)
         self.counted(tool, reply, len(found), self.repeats(inv, found))
-        return found
+        return {"people": found, "replies": [(reply.key, entry)],
+                "pages": people.page_links(reply.output, inv["name"])}
 
     def facts(self, hit, entry):
         """(what the outreach template for this source type needs, None), or (None, why) when
@@ -215,12 +226,13 @@ class Engine:
     # ---- steps 4 and 8: the agents' name review, then the user's approval ----------------
 
     def review(self, investors, found, step):
-        """Agents review the names; the user approves; the approved people join their
-        investor. Returns the newly approved people, per investor."""
-        groups = [merge(group, inv["people"]) for inv, group in zip(investors, found)]
-        self.agent_review([p for group in groups for p in group], step)
-        groups = [merge([p for p in group if not p.get("deleted")], inv["people"])
-                  for inv, group in zip(investors, groups)]
+        """Agents review the names code read and pull more names from the full replies; the
+        user approves; the approved people join their investor. Returns the newly approved
+        people, per investor."""
+        groups = [merge(f["people"], inv["people"]) for inv, f in zip(investors, found)]
+        pulled = self.agent_review(investors, groups, [f["replies"] for f in found], step)
+        groups = [merge([p for p in group if not p.get("deleted")] + more, inv["people"])
+                  for inv, group, more in zip(investors, groups, pulled)]
         approved = self.user_approval([p for group in groups for p in group])
         new = [[p for p in group if id(p) in approved] for group in groups]
         for inv, group in zip(investors, new):
@@ -228,13 +240,22 @@ class Engine:
             self.approved += len(group)
         return new
 
-    def agent_review(self, found, step):
-        """A recommendation with its own link is kept as is; every other name goes to agents."""
-        to_review = [p for p in found if p["link_from"] != "recommendation"]
-        items = [{"id": "n%d" % i, "investor": p["investor"], "investor_linkedin": p["investor_linkedin"],
-                  "name_as_found": p["found_as"], "source_type": p["type"], "reply_text": p["around"],
+    def agent_review(self, investors, groups, replies, step):
+        """A recommendation with its own link is kept as is; every other name code read goes
+        to the agents, and so does the full text of every reply of steps 3 and 7. Returns the
+        people the agents pulled from the replies themselves, per investor."""
+        to_review = [p for group in groups for p in group if p["link_from"] != "recommendation"]
+        items = [{"id": "n%d" % i, "kind": "name", "investor": p["investor"],
+                  "investor_linkedin": p["investor_linkedin"], "name_as_found": p["found_as"],
+                  "source_type": p["type"], "reply_text": p["around"],
                   "reply_file": self.store.path(p["sources"][0])} for i, p in enumerate(to_review, 1)]
-        verdicts = self.tasks.ask(step, agents.NAME_REVIEW, items, agents.name_verdict)
+        texts = [(n, key, entry) for n, listed in enumerate(replies)
+                 for key, entry in dict(reversed(listed)).items()]
+        full = [{"id": "f%d" % i, "kind": "reply", "investor": investors[n]["name"],
+                 "investor_linkedin": investors[n]["linkedin"],
+                 "entry": entry["title"] if entry else "", "reply_text": self.store.text(key),
+                 "reply_file": self.store.path(key)} for i, (n, key, entry) in enumerate(texts, 1)]
+        verdicts = self.tasks.ask(step, agents.NAME_REVIEW, items + full, agents.review_verdict)
         for item, p in zip(items, to_review):
             verdict = verdicts[item["id"]]
             if verdict["verdict"] == "delete":
@@ -242,6 +263,17 @@ class Engine:
                 self.drop(p, "name review (agent): " + verdict["reason"])
             else:
                 p.update(name=" ".join(verdict["name"].split()), tie_quote=verdict["quote"])
+        pulled = [[] for _ in investors]
+        for item, (n, key, entry) in zip(full, texts):
+            for said in verdicts[item["id"]]["names"]:
+                p = self.person(investors[n], " ".join(said["name"].split()), key, said["quote"])
+                hit = {"field": said["tie"], "company": said.get("company", "").strip(), "size": 0}
+                facts, why_not = self.facts(hit, entry)
+                if facts:
+                    pulled[n].append(dict(p, domain="", tie_quote=said["quote"], **facts))
+                else:
+                    self.drop(p, why_not)
+        return pulled
 
     def user_approval(self, listed):
         """The user approves or deletes, and names the wealth and fame exclusions. Returns the
@@ -355,14 +387,25 @@ class Engine:
         return searches
 
     def other_sources(self, inv, searches):
-        """The agent's searches on the same four search tools."""
+        """Step 7: the agent's searches on Google, AI Overview, AI Mode and DuckDuckGo, a
+        YouTube search, the industry site searches, then a read of every page those web and
+        industry hits link to when the hit names the investor."""
+        name = no_quotes(inv["name"])
         calls = []
         for q in searches:
             calls += [(GOOGLE, {"body": {"query": q}}), (AI_OVERVIEW, {"body": {"prompt": q}}),
                       (AI_MODE, {"queryParams": {"q": q}}),
                       (DUCKDUCKGO, {"queryParams": {"q": q, "m": 20}})]
-        groups = at_once([lambda c=c: self.listed_people(inv, c[0], c[1]) for c in calls])
-        return [p for group in groups for p in group]
+        for site in INDUSTRY_SITES:
+            q = "site:%s %s" % (site, name)
+            calls += [(DUCKDUCKGO, {"queryParams": {"q": q, "m": 20}}),
+                      (GOOGLE, {"body": {"query": q}}), (AI_OVERVIEW, {"body": {"prompt": q}})]
+        youtube = (YOUTUBE, {"queryParams": {"q": no_quotes(inv["name"] + " " + inv["firm"])}})
+        finds = at_once([lambda c=c: self.search(inv, c[0], c[1]) for c in calls + [youtube]])
+        pages = sorted({link for find in finds[:-1] for link in find["pages"]})   # not YouTube's
+        read = at_once([lambda link=link: self.search(inv, PAGE, {"body": {"url": link}})
+                        for link in pages])
+        return together(finds + read)
 
 
 NO_QUOTES = {ord(c): None for c in "\"“”„«»"}

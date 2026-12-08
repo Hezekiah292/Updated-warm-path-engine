@@ -204,3 +204,20 @@ def _split(text):
         if m:
             listed.append(m.group(0))
     return listed, whole
+
+
+# ---- step 7: the pages to read -----------------------------------------------------------
+
+def page_links(output, investor):
+    """The links of the search hits that name the investor: a result item with a link whose
+    own text holds every word of the investor's name."""
+    parts = [w for w in re.findall(r"[^\W\d_]+", norm(investor)) if len(w) > 1]
+    found = []
+    for d in dicts_in(output):
+        link = next((d[k] for k in ("link", "url", "href")
+                     if isinstance(d.get(k), str) and d[k].startswith("http")), None)
+        text = " ".join(v for v in d.values() if isinstance(v, str))
+        said = set(re.findall(r"[^\W\d_]+", norm(text.replace(link or "", ""))))
+        if link and parts and all(w in said for w in parts) and link not in found:
+            found.append(link)
+    return found

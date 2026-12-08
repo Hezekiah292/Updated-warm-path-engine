@@ -56,10 +56,12 @@ def answers(**by_word):
 class FakeAgents:
     """Writes a verdict file for every batch file, as the agents would."""
 
-    def __init__(self, names=None, searches=None, check1=None, check2=None):
+    def __init__(self, names=None, searches=None, check1=None, check2=None, pulled=None, deep=None):
         self.names = names or {}                 # name as found -> full name, or ("delete", why)
         self.searches = searches or {}           # investor -> [search, ...]
         self.removes = {"step9_check1": check1 or {}, "step9_check2": check2 or {}}   # name -> why
+        self.pulled = pulled or {}               # text in a reply -> the names an agent pulls from it
+        self.deep = deep or {}                   # name -> (deep-check verdict, quote)
         self.items = {}                          # step -> every item written for it
 
     def __call__(self, step, folder):
@@ -76,6 +78,11 @@ class FakeAgents:
     def verdict(self, step, item):
         if step == "step7_searches":
             return {"searches": self.searches.get(item["investor"], [])}
+        if step == "step9_deep_check":
+            return dict(zip(("verdict", "quote"), self.deep.get(item["name"], ("DROP_ROW", item["investor"]))))
+        if item.get("kind") == "reply":
+            return {"names": [n for text, names in self.pulled.items() if text in item["reply_text"]
+                              for n in names]}
         if step.startswith("step9"):
             why = self.removes[step].get(item["name"])
             return {"verdict": "remove", "reason": why} if why else {"verdict": "keep"}

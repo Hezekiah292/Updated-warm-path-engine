@@ -88,21 +88,24 @@ def run(investors_file, budget, bell, out, calls, ask=ask_on_terminal, monid=Non
             f.write(json.dumps(dict(facts, event=event), ensure_ascii=False) + "\n")
 
     spend = Budget(budget)
-    client = Client(store, spend, Stops(ask), bell, monid or Monid(), now, log=log)
+    client = Client(store, spend, Stops(ask), bell, monid or Monid(), now, log, sleep)
     tasks = AgentTasks(out, say, sleep, agents_hook)
     code = {"at start": fingerprint(), "asked about": None}
 
     def between_steps():
         """The code is frozen during a run. A change is applied only after the user types
-        "Approve", once shown exactly which data would be lost; otherwise it applies next run."""
+        "Approve", once shown exactly which data would be lost; otherwise it applies next run.
+        An approved change restarts the whole run: the budget is signed again, the spend
+        counts from $0 and the saved replies are reused."""
         current = fingerprint()
         if current in (code["at start"], code["asked about"]):
             return
         code["asked about"] = current
         answer = ask(
-            "The engine code changed during this run. Applying it now restarts the run on the new "
-            "code. Lost: the budget signature and this run's spend count ($%.2f spent; the "
-            "budget would count from $0 again), the name approvals and wealth and fame exclusions "
+            "The engine code changed during this run. Applying it now restarts the whole run on "
+            "the new code: the budget is signed again, the spend counts from $0 and the saved "
+            "replies are reused. Lost: the budget signature and this run's spend count ($%.2f "
+            "spent), the name approvals and wealth and fame exclusions "
             "given so far (%d names approved, asked again), and the call-type stop counts. Not "
             "lost: no call is in flight, and every saved reply and agent verdict file is kept "
             "and reused. Type Approve to apply it now; anything else applies it next run."
@@ -124,11 +127,11 @@ def run(investors_file, budget, bell, out, calls, ask=ask_on_terminal, monid=Non
                         "reason": "the outreach template cannot be filled: " + output.missing_part(p)})
     over = spend.spent - spend.cap
     final = ask("%d warm paths for %d investors; %d rows dropped (listed in the Dropped sheet); "
-                "%d investors with no profile; %d calls sent again because Monid gave no run id to "
-                "ask about. Spent $%.2f of $%.2f (overspend of $5 or less: %s). "
+                "%d links removed by the deep check; %d investors with no profile; %d calls sent "
+                "again on your Resend. Spent $%.2f of $%.2f (overspend of $5 or less: %s). "
                 "Write the final file? (yes/no)"
-                % (len(kept), len({p["investor"] for p in kept}), len(dropped), len(engine.no_profile),
-                   client.sent_again_blind, spend.spent, spend.cap, "TRUE" if over <= 5 else "FALSE"))
+                % (len(kept), len({p["investor"] for p in kept}), len(dropped),
+                   sum(1 for p in kept if p.get("link_removed")), len(engine.no_profile), client.resent, spend.spent, spend.cap, "TRUE" if over <= 5 else "FALSE"))
     if final.strip().lower() != "yes":
         say("Final gate not passed: no file written.")
         return None
