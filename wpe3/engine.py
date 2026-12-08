@@ -163,6 +163,13 @@ class Engine:
             body["currentCompanies"] = companies
         reply = self.call(inv, HARVEST, {"body": body})
         profile = people.own_profile(reply.output, inv["linkedin"]) if reply else None
+        if companies and reply and not profile:
+            # The company filter found no one: search the name alone once more; the given link
+            # still decides which result is the investor.
+            self.counted(HARVEST, reply, 0)
+            body = {k: v for k, v in body.items() if k != "currentCompanies"}
+            reply = self.call(inv, HARVEST, {"body": body})
+            profile = people.own_profile(reply.output, inv["linkedin"]) if reply else None
         if reply and not profile:
             self.counted(HARVEST, reply, 0)
         return profile, reply
