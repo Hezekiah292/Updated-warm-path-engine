@@ -60,6 +60,7 @@ class Step4NameRules(unittest.TestCase):
         self.assertIsNone(names.clean("Paul A. Kudlow", "Paul Kudlow"))
         self.assertTrue(names.is_investor("Debora Marotti Dumont", "Debora Dumont"))
         self.assertFalse(names.is_investor("Jane Kudlow", "Paul Kudlow"))
+        self.assertIsNone(names.clean("Vincent Ossipow Affiliation", "Vincent Ossipow"))
 
     def test_half_names_are_flagged_not_dropped(self):
         self.assertEqual(names.clean("Hing W.", "Paul Kudlow"), "Hing W.")

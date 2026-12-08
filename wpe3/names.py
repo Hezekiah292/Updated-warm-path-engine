@@ -112,7 +112,9 @@ def is_investor(name, investor):
     theirs = [w for w in words(investor) if len(w) > 1]
     if not mine or not theirs:
         return False
-    return set(mine) <= set(theirs) or (mine[-1] == theirs[-1] and mine[0] in theirs)
+    if set(mine) <= set(theirs) or set(theirs) <= set(mine):
+        return True               # the investor's name, with words left out or added
+    return mine[-1] == theirs[-1] and mine[0] in theirs
 
 
 def expand_initials(found, reply_text):

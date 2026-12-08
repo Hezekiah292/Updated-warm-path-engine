@@ -58,6 +58,7 @@ def routes():
 class Run(unittest.TestCase):
     def setUp(self):
         self.out = tempfile.mkdtemp()
+        self.calls = tempfile.mkdtemp()
         self.investors = os.path.join(self.out, "investors.json")
         self.write([PAUL])
         self.said = []
@@ -69,7 +70,7 @@ class Run(unittest.TestCase):
     def run_engine(self, fake, ask=None, budget=10, bell=100, now=lambda: 0):
         self.ask = ask or answers(**YES)
         self.slept = []
-        return cli.run(self.investors, budget, bell, self.out, ask=self.ask, transport=fake, now=now,
+        return cli.run(self.investors, budget, bell, self.out, self.calls, ask=self.ask, transport=fake, now=now,
                        say=self.said.append, sleep=self.slept.append)
 
     def sheet(self, path):
@@ -299,7 +300,7 @@ class Run(unittest.TestCase):
 
     def test_step_7_runs_at_exactly_9_and_is_skipped_at_10(self):
         for count, expected in ((9, 8), (10, 0)):
-            self.out = tempfile.mkdtemp()
+            self.calls = tempfile.mkdtemp()
             recommenders = ["%sala %sarton" % (c, c) for c in "BDFGHKLMNP"[:count]]
             fake = FakeMonid([(PROFILE, "paulkudlow", anyapi_profile()),
                               (HARVEST, '"firstName": "Paul"', full_profile(recommenders, papers=()))])
@@ -318,17 +319,21 @@ class Run(unittest.TestCase):
         self.assertIn("Spent $0.00 of $10.00", self.ask.asked[-1])
 
     def test_saved_replies_in_their_own_folder_are_reused_under_a_new_out_folder(self):
-        calls = tempfile.mkdtemp()
-        run = lambda fake: cli.run(self.investors, 10, 100, tempfile.mkdtemp(), ask=answers(**YES), transport=fake,
-                                   now=lambda: 0, say=self.said.append, sleep=lambda s: None, calls=calls)
-        run(FakeMonid(routes()))
+        self.run_engine(FakeMonid(routes()))
+        self.out = tempfile.mkdtemp()                    # a new --out, the same --calls
         second = FakeMonid(routes())
-        self.assertEqual(len(self.sheet(run(second))), 3)
+        self.assertEqual(len(self.sheet(self.run_engine(second))), 3)
         self.assertEqual(second.sent, [])
+        self.assertIn("saved replies found in " + self.calls, self.ask.asked[1])
+        self.assertNotIn(" 0 saved replies", self.ask.asked[1])
 
     def test_the_command_line(self):
         with self.assertRaises(SystemExit):
-            cli.main(["run", "--investors", self.investors, "--budget", "5", "--bell", "2026-12-08T16:00:00", "--out", self.out])
+            cli.main(["run", "--investors", self.investors, "--budget", "5", "--bell", "2026-12-08T16:00:00",
+                      "--out", self.out, "--calls", self.calls])          # a bell with no time zone
+        with self.assertRaises(SystemExit):
+            cli.main(["run", "--investors", self.investors, "--budget", "5", "--bell", "2026-12-08T16:00:00+00:00",
+                      "--out", self.out])                                 # no folder of saved replies
         self.assertEqual(cli.bell_time("2026-12-08T16:00:00+00:00"), cli.bell_time("2026-12-08T17:00:00+01:00"))
 
     def test_after_the_bell_no_new_calls(self):
@@ -353,7 +358,7 @@ class Run(unittest.TestCase):
         self.assertTrue(all("calls with 0 names" in q for q in stop_questions))
         self.assertEqual(approved.count(GOOGLE), 25 + 2)                          # count reset: every call goes out
 
-        self.out = tempfile.mkdtemp()
+        self.calls = tempfile.mkdtemp()
         refuse = answers(**dict(YES, stopped="no"))
         fake = make()
         self.run_engine(fake, ask=refuse)

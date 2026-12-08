@@ -53,6 +53,18 @@ def strings_in(data):
             yield from strings_in(value)
 
 
+def strings_with_item(data, item=None):
+    """Every string in a reply, with the result item (the nearest dict) that holds it."""
+    if isinstance(data, str):
+        yield data, item
+    elif isinstance(data, dict):
+        for value in data.values():
+            yield from strings_with_item(value, data)
+    elif isinstance(data, list):
+        for value in data:
+            yield from strings_with_item(value, item)
+
+
 # ---- step 2: the investor's profile ------------------------------------------------------
 
 def first_last_companies(output):
@@ -110,7 +122,7 @@ def listed_names(output, investor):
     """Names in author lists, inventor lists, team lists and "co-founded with".
     Returns dicts: found (the name as written), field, size (of its list; 0 when the list is
     cut short or says "et al", so its size is unknown), company, domain, and around (the
-    result item or the text the list sits in)."""
+    result item the list sits in)."""
     found = []
     for d in dicts_in(output):
         for key, value in d.items():
@@ -120,15 +132,16 @@ def listed_names(output, investor):
                 items, whole = _names_of(value)
                 found += [_hit(i["name"], field, len(items) if whole else 0, around,
                                i["company"], i["domain"]) for i in items]
-    for text in strings_in(output):
+    for text, item in strings_with_item(output):
+        around = json.dumps(item, ensure_ascii=False) if item is not None else text
         for m in LABELS.finditer(text):
             field = next(f for start, f in LABEL_FIELD.items() if start in m.group(1).lower())
             listed, whole = _split(m.group(2))
-            found += [_hit(n, field, len(listed) if whole else 0, text) for n in listed]
+            found += [_hit(n, field, len(listed) if whole else 0, around) for n in listed]
         for m in COFOUNDED.finditer(text):
             if _investor_did_it(text, m.start(), investor):
                 listed, _ = _split(m.group(2))
-                found += [_hit(n, "cofounder", 0, text, (m.group(1) or "").strip()) for n in listed]
+                found += [_hit(n, "cofounder", 0, around, (m.group(1) or "").strip()) for n in listed]
     return found
 
 

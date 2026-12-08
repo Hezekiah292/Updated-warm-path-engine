@@ -94,6 +94,12 @@ class Step3People(unittest.TestCase):
         self.assertNotIn("Acme", jane["around"])
         self.assertEqual((cy["company"], jane["company"]), ("Acme Bio", ""))
 
+    def test_a_labelled_list_comes_with_its_result_item_too(self):
+        output = {"organic_results": [{"title": "Paper X", "description": "Authors: Jane Doe, John Roe"}]}
+        jane = people.listed_names(output, "Paul Kudlow")[0]
+        self.assertIn("Paper X", jane["around"])
+        self.assertEqual(people.listed_names("Authors: Jane Doe", "Paul Kudlow")[0]["around"], "Authors: Jane Doe")
+
     def test_names_in_free_text_are_not_taken(self):
         output = {"snippet": "Paul Kudlow spoke with Jane Doe and John Roe at the panel."}
         self.assertEqual(people.listed_names(output, "Paul Kudlow"), [])
