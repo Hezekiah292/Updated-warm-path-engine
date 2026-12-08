@@ -163,11 +163,18 @@ class Engine:
             body["currentCompanies"] = companies
         reply = self.call(inv, HARVEST, {"body": body})
         profile = people.own_profile(reply.output, inv["linkedin"]) if reply else None
-        if companies and reply and not profile:
-            # The company filter found no one: search the name alone once more; the given link
-            # still decides which result is the investor.
+        # The full company filter found no one: try only the investor's own firm, then the name
+        # alone; the given link still decides which result is the investor.
+        word = (inv.get("firm") or "").split()[0].lower() if (inv.get("firm") or "").split() else ""
+        firm_only = [c for c in companies if word and word in c.lower()]
+        retries = ([firm_only] if firm_only and firm_only != companies else []) + ([None] if companies else [])
+        for only in retries:
+            if not reply or profile:
+                break
             self.counted(HARVEST, reply, 0)
             body = {k: v for k, v in body.items() if k != "currentCompanies"}
+            if only:
+                body["currentCompanies"] = only
             reply = self.call(inv, HARVEST, {"body": body})
             profile = people.own_profile(reply.output, inv["linkedin"]) if reply else None
         if reply and not profile:
