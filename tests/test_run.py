@@ -1,22 +1,27 @@
-"""Steps 1-11 end to end through the one command's run(), with a fake Monid."""
+"""Steps 1-11 end to end through the one command's run(), with a fake Monid and fake agents."""
 import json
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 from openpyxl import load_workbook
 
-from tests.fake import FakeMonid, answers
+from tests.fake import FakeAgents, FakeMonid, answers
 from wpe3 import __main__ as cli
+from wpe3 import engine as engine_module
+from wpe3.monid import Tool
 
 PAUL = {"name": "Paul Kudlow", "firm": "TrendMD", "linkedin": "https://www.linkedin.com/in/paulkudlow"}
 PROFILE, HARVEST = "/linkedin.profile", "/harvestapi/linkedin-profile-search-by-name"
 GOOGLE, OVERVIEW, AI_MODE, DDG = "/serp/google", "/google.ai_overview_preview", "/google/ai-mode", "/duckduckgo/search"
-APOLLO, SALES_NAV = "/people/match", "/linkedin.search_leads"
-
-
-STEP_7 = "{name} {firm}; {name} co-founded"
-YES = {"Step 7": STEP_7, "Sign?": "yes", "Names for": "approve", "stopped": "Approve", "final file": "yes"}
+APOLLO, SALES_NAV, PERSON = "/people/match", "/linkedin.search_leads", "/linkedin/person_profile"
+YES = {"Wealth and fame": "none", "Sign?": "yes", "Names to approve": "approve", "stopped": "Approve",
+       "final file": "yes"}
+REVIEW = {"Paul Kudlow": ("delete", "the investor"), "Omega Funds": ("delete", "a firm, not a person"),
+          "RS McIntyre": "Roger S. McIntyre"}
+SEARCHES = {"Paul Kudlow": ["Paul Kudlow TrendMD", '"Paul Kudlow" co-founded']}
+TORONTO = {"experience": [{"companyName": "University of Toronto"}]}
 
 
 def anyapi_profile(first="Paul", last="Kudlow"):
@@ -46,6 +51,7 @@ def routes():
             "title": "Paper X", "authors": ["Paul Kudlow", "RS McIntyre", "Roger S. McIntyre", "Jane Doe", "Omega Funds"],
             "snippet": "Jane Doe, University of Toronto; Roger S. McIntyre, UHN"}]}),
         (HARVEST, '"firstName": "Jane"', found_profile("Jane", "Doe", "University of Toronto", "jane-doe-7")),
+        (PERSON, "jane-doe-7", TORONTO),
         (SALES_NAV, "Roger S. McIntyre", [{"firstName": "Roger S.", "lastName": "McIntyre",
                                            "url": "https://www.linkedin.com/in/ACwAAB",
                                            "currentPositions": [{"companyName": "Nowhere Bio"}]}]),
@@ -57,8 +63,7 @@ def routes():
 
 class Run(unittest.TestCase):
     def setUp(self):
-        self.out = tempfile.mkdtemp()
-        self.calls = tempfile.mkdtemp()
+        self.out, self.calls, self.old = tempfile.mkdtemp(), tempfile.mkdtemp(), tempfile.mkdtemp()
         self.investors = os.path.join(self.out, "investors.json")
         self.write([PAUL])
         self.said = []
@@ -67,50 +72,56 @@ class Run(unittest.TestCase):
         with open(self.investors, "w") as f:
             json.dump(rows, f)
 
-    def run_engine(self, fake, ask=None, budget=10, bell=100, now=lambda: 0):
+    def run_engine(self, fake, ask=None, budget=10, bell=100, now=lambda: 0, agents=None, **more):
         self.ask = ask or answers(**YES)
+        self.agents = agents or FakeAgents(REVIEW, SEARCHES)
         self.slept = []
-        return cli.run(self.investors, budget, bell, self.out, self.calls, ask=self.ask, transport=fake, now=now,
-                       say=self.said.append, sleep=self.slept.append)
+        more.setdefault("fingerprint", lambda: "same code")
+        return cli.run(self.investors, budget, bell, self.out, self.calls, ask=self.ask, monid=fake, now=now,
+                       say=self.said.append, sleep=self.slept.append, old_calls=self.old, agents_hook=self.agents,
+                       **more)
 
-    def sheet(self, path):
-        return [list(r) for r in load_workbook(path).active.iter_rows(values_only=True)][1:]
+    def sheet(self, path, name="Warm paths"):
+        return [list(r) for r in load_workbook(path)[name].iter_rows(values_only=True)][1:]
+
+    def dropped(self, path):
+        return {r[1]: r[2] for r in self.sheet(path, "Dropped")}
 
     def log(self):
         with open(os.path.join(self.out, "log.jsonl")) as f:
             return [json.loads(line) for line in f]
 
+    def asked(self, word):
+        return [q for q in self.ask.asked if word in q]
+
     # ---- the whole run -------------------------------------------------------------------
 
     def test_steps_1_to_11_end_to_end(self):
         fake = FakeMonid(routes(), rate_limited=[(HARVEST, '"firstName": "Roger"')])
-        path = self.run_engine(fake)
+        path = self.run_engine(fake, agents=FakeAgents(REVIEW, SEARCHES, check1={"Roger S. McIntyre": "no link"}))
         rows = {r[2]: r for r in self.sheet(path)}
         self.assertEqual(set(rows), {"Marc Chodorow", "Jane Doe", "Alan Turing"})
-        self.assertEqual(rows["Marc Chodorow"][3:], ["https://www.linkedin.com/in/marc-chodorow-1", "recommendation",
-                                                    "Paul is a great builder.", "I saw that you Paul is a great builder.",
-                                                    "strong"])
-        self.assertEqual(rows["Jane Doe"][3:], ["https://www.linkedin.com/in/jane-doe-7", "paper",
-                                               "Co-authored 'Paper X' (Journal Y, 2019)",
-                                               "I saw that you Co-authored 'Paper X' (Journal Y, 2019)", "medium"])
-        self.assertEqual(rows["Alan Turing"][3:], ["https://www.linkedin.com/in/alan-turing-99", "company",
-                                                  "Co-founder at TrendMD with Paul Kudlow",
-                                                  "I saw that you Co-founder at TrendMD with Paul Kudlow", "strong"])
-        dropped = {e["name"]: e["why"] for e in self.log() if e["event"] == "row dropped"}
-        self.assertEqual(dropped, {"Roger S. McIntyre": "no link passed step 5 or step 6"})
+        self.assertEqual(rows["Marc Chodorow"][3:], [
+            "https://www.linkedin.com/in/marc-chodorow-1", "recommendation", "Paul is a great builder.",
+            "I saw you wrote on Paul Kudlow's LinkedIn that Paul is a great builder.", "strong"])
+        self.assertEqual(rows["Jane Doe"][3:], [
+            "https://www.linkedin.com/in/jane-doe-7", "paper", "Co-authored 'Paper X' (Journal Y, 2019)",
+            "I saw you co-authored 'Paper X' (Journal Y, 2019) with Paul Kudlow", "medium"])
+        self.assertEqual(rows["Alan Turing"][3:], [
+            "https://www.linkedin.com/in/alan-turing-99", "company", "Co-founder at TrendMD with Paul Kudlow",
+            "I saw you co-founded TrendMD with Paul Kudlow", "strong"])
+        self.assertEqual(self.dropped(path), {
+            "Paul Kudlow": "name review (agent): the investor",
+            "Omega Funds": "name review (agent): a firm, not a person",
+            "Roger S. McIntyre": "final check (agents), check 1: no link"})
 
-    def test_the_user_is_asked_only_at_intake_for_spend_for_names_and_at_the_final_gate(self):
+    def test_the_user_is_asked_only_for_spend_at_the_name_approvals_and_at_the_final_gate(self):
         self.run_engine(FakeMonid(routes()))
-        kinds = [next(k for k in ("Step 7", "Sign?", "Names for", "final file") if k in q) for q in self.ask.asked]
-        self.assertEqual(kinds, ["Step 7", "Sign?", "Names for", "Names for", "final file"])
-        self.assertIn("Budget $10.00 is the cap", self.ask.asked[1])
-        self.assertIn("0 saved replies found", self.ask.asked[1])
-
-    def test_intake_no_step_7_searches_given_means_nothing_is_called(self):
-        for answer in ("", "{name} {company}"):
-            fake = FakeMonid(routes())
-            self.assertIsNone(self.run_engine(fake, ask=answers(**dict(YES, **{"Step 7": answer}))))
-            self.assertEqual(fake.sent, [])
+        kinds = [next(k for k in ("Sign?", "Names to approve", "Wealth and fame", "final file") if k in q)
+                 for q in self.ask.asked]
+        self.assertEqual(kinds, ["Sign?", "Names to approve", "Wealth and fame", "Names to approve",
+                                 "Wealth and fame", "final file"])
+        self.assertIn("Budget $10.00 is the cap", self.ask.asked[0])
 
     def test_step_2_inputs(self):
         fake = FakeMonid(routes())
@@ -126,15 +137,29 @@ class Run(unittest.TestCase):
         self.assertIn((GOOGLE, {"body": {"query": "Paper X Paul Kudlow"}}), fake.sent)
         self.assertIn((OVERVIEW, {"body": {"prompt": "Paper X Paul Kudlow"}}), fake.sent)
         self.assertIn((DDG, {"queryParams": {"q": "Paper X", "m": 20}}), fake.sent)
-        self.assertTrue(any(e == AI_MODE and 'publication "Paper X" with Paul Kudlow' in i["queryParams"]["q"]
+        self.assertTrue(any(e == AI_MODE and "publication Paper X with Paul Kudlow" in i["queryParams"]["q"]
                             for e, i in fake.sent))
+
+    def test_no_search_is_ever_put_in_quotes(self):
+        quoted = [(PROFILE, "paulkudlow", anyapi_profile()),
+                  (HARVEST, '"firstName": "Paul"', full_profile(papers=('The "Big" Paper',)))]
+        fake = FakeMonid(quoted)
+        self.run_engine(fake)
+        searches = [json.dumps(i, ensure_ascii=False) for e, i in fake.sent if e in (GOOGLE, OVERVIEW, AI_MODE, DDG)]
+        self.assertEqual(len(searches), 4 + 8)
+        for text in searches:
+            self.assertNotIn('\\"', text)
+        self.assertIn((DDG, {"queryParams": {"q": "The Big Paper", "m": 20}}), fake.sent)
+        self.assertIn((GOOGLE, {"body": {"query": "Paul Kudlow co-founded"}}), fake.sent)
 
     def test_another_persons_profile_is_not_read(self):
         fake = FakeMonid([(PROFILE, "paulkudlow", anyapi_profile()),
                           (HARVEST, '"firstName": "Paul"', full_profile(slug="paul-kudlow-999"))])
         self.assertEqual(self.sheet(self.run_engine(fake)), [])
+        self.assertIn({"event": "no profile", "investor": "Paul Kudlow"}, self.log())
+        self.assertIn("1 investors with no profile", self.ask.asked[-1])
 
-    # ---- step 1 --------------------------------------------------------------------------
+    # ---- step 1 and spend ----------------------------------------------------------------
 
     def test_step_1_bad_rows_are_refused_and_never_called(self):
         self.write([PAUL, dict(PAUL, name="Dr. Bad Row", linkedin="https://www.linkedin.com/in/badrow")])
@@ -142,82 +167,146 @@ class Run(unittest.TestCase):
         self.run_engine(fake)
         self.assertIn("Refused: Dr. Bad Row (name has a title or extra characters)", self.said)
         self.assertFalse(any("badrow" in json.dumps(i) for _, i in fake.sent))
-        self.assertIn("1 investors, 1 refused", self.ask.asked[1])
-
-    # ---- spend and the gates -------------------------------------------------------------
+        self.assertIn("1 investors, 1 refused", self.ask.asked[0])
 
     def test_nothing_is_called_until_the_budget_is_signed(self):
         fake = FakeMonid(routes())
         self.assertIsNone(self.run_engine(fake, ask=answers(**dict(YES, **{"Sign?": "no"}))))
         self.assertEqual(fake.sent, [])
 
-    def test_step_4_gate_deleted_names_do_not_go_on(self):
-        def ask(question):
-            if "Names for" in question and "Jane Doe" in question:
-                number = next(line.split(".")[0].strip() for line in question.splitlines() if "Jane Doe" in line)
-                return "delete " + number
-            return "approve" if "Names for" in question else STEP_7 if "Step 7" in question else "yes"
-        fake = FakeMonid(routes())
-        names = {r[2] for r in self.sheet(self.run_engine(fake, ask=ask))}
-        self.assertEqual(names, {"Marc Chodorow", "Alan Turing"})
-        self.assertFalse(any(e == HARVEST and i["body"]["firstName"] == "Jane" for e, i in fake.sent))
-
-    def test_step_4_gate_lists_only_names_that_passed_the_rules(self):
-        self.run_engine(FakeMonid(routes()))
-        first_gate = next(q for q in self.ask.asked if "Names for" in q)
-        self.assertIn("Roger S. McIntyre (paper)", first_gate)
-        self.assertIn("Marc Chodorow (recommendation)", first_gate)
-        for junk in ("Omega Funds", "RS McIntyre", ". Paul Kudlow"):
-            self.assertNotIn(junk, first_gate)
-        self.assertEqual(first_gate.count("Roger S. McIntyre"), 1)
-
-    def test_step_4_gate_no_answer_means_nothing_is_approved(self):
-        fake = FakeMonid(routes())
-        path = self.run_engine(fake, ask=answers(**dict(YES, **{"Names for": ""})))
-        self.assertEqual(self.sheet(path), [])
-        self.assertEqual(fake.count(SALES_NAV), 0)
-
-    def test_step_4_gate_flags_half_names(self):
-        fake = FakeMonid([(PROFILE, "paulkudlow", anyapi_profile()),
-                          (HARVEST, '"firstName": "Paul"', full_profile(recommenders=("Hing W.",), papers=()))])
-        self.run_engine(fake)
-        self.assertIn("Hing W. (recommendation) FLAGGED: half a name", self.ask.asked[2])
-
     def test_final_gate_no_means_no_file(self):
-        ask = answers(**dict(YES, **{"final file": "no"}))
-        self.assertIsNone(self.run_engine(FakeMonid(routes()), ask=ask))
+        self.assertIsNone(self.run_engine(FakeMonid(routes()), ask=answers(**dict(YES, **{"final file": "no"}))))
         self.assertFalse(os.path.exists(os.path.join(self.out, "warm_paths.xlsx")))
 
-    # ---- steps 5 and 6 -------------------------------------------------------------------
+    # ---- A: recommendations --------------------------------------------------------------
+
+    def test_a_recommendations_own_link_is_kept_as_is_with_no_review_and_never_paid_for(self):
+        profile = full_profile(recommenders=("Marc Chodorow", "Hing W."), papers=())
+        profile[0]["receivedRecommendations"][0]["givenByLink"] = "https://www.linkedin.com/in/wardmediadesign"
+        fake = FakeMonid([(PROFILE, "paulkudlow", anyapi_profile()), (HARVEST, '"firstName": "Paul"', profile)])
+        rows = {r[2]: r[3] for r in self.sheet(self.run_engine(fake))}
+        self.assertEqual(rows, {"Marc Chodorow": "https://www.linkedin.com/in/wardmediadesign",
+                                "Hing W.": "https://www.linkedin.com/in/hing-w.-1"})
+        self.assertFalse(any(e in (HARVEST, SALES_NAV, PERSON) and ("Marc" in json.dumps(i) or "Hing" in json.dumps(i))
+                             for e, i in fake.sent))
+        self.assertNotIn("step4_names", self.agents.items)               # nothing for the agents to review
+        self.assertNotIn("FLAGGED", self.asked("Names to approve")[0])
+
+    def test_a_recommendation_with_no_link_goes_to_the_name_review(self):
+        profile = full_profile(papers=())
+        del profile[0]["receivedRecommendations"][0]["givenByLink"]
+        fake = FakeMonid([(PROFILE, "paulkudlow", anyapi_profile()), (HARVEST, '"firstName": "Paul"', profile)])
+        self.run_engine(fake)
+        self.assertEqual([i["name_as_found"] for i in self.agents.items["step4_names"]], ["Marc Chodorow"])
+
+    # ---- B: the agents' name review, then the user ---------------------------------------
+
+    def test_names_go_to_the_agents_with_their_reply_text_before_the_user_sees_them(self):
+        self.run_engine(FakeMonid(routes()))
+        items = {i["name_as_found"]: i for i in self.agents.items["step4_names"]}
+        self.assertEqual(set(items), {"Paul Kudlow", "RS McIntyre", "Roger S. McIntyre", "Jane Doe", "Omega Funds"})
+        self.assertIn("University of Toronto", items["Jane Doe"]["reply_text"])
+        self.assertTrue(os.path.exists(items["Jane Doe"]["reply_file"]))
+        self.assertEqual((items["Jane Doe"]["investor"], items["Jane Doe"]["source_type"]), ("Paul Kudlow", "paper"))
+        self.assertTrue(os.path.isdir(os.path.join(self.out, "agent_tasks", "step4_names")))
+        first = self.asked("Names to approve")[0]
+        self.assertIn("Roger S. McIntyre, for Paul Kudlow (paper)", first)
+        self.assertEqual(first.count("McIntyre"), 1)                     # expanded, and listed once
+        for junk in ("Omega Funds", "RS McIntyre", ". Paul Kudlow,"):
+            self.assertNotIn(junk, first)
+
+    def test_code_applies_no_name_rules_of_its_own(self):
+        odd = routes()
+        odd[2] = (GOOGLE, "Paper X Paul Kudlow", {"title": "Paper X", "authors": ["sonali de Rycker", "Jordan Boston"]})
+        self.run_engine(FakeMonid(odd), agents=FakeAgents({}, SEARCHES))
+        first = self.asked("Names to approve")[0]
+        self.assertIn("sonali de Rycker", first)
+        self.assertIn("Jordan Boston", first)
+
+    def test_names_the_user_deletes_do_not_go_on(self):
+        def ask(question):
+            if "Names to approve" in question and "Jane Doe" in question:
+                number = next(line.split(".")[0].strip() for line in question.splitlines() if "Jane Doe" in line)
+                return "delete " + number
+            return next(a for word, a in YES.items() if word in question)
+        fake = FakeMonid(routes())
+        path = self.run_engine(fake, ask=ask)
+        self.assertEqual({r[2] for r in self.sheet(path)}, {"Marc Chodorow", "Alan Turing", "Roger S. McIntyre"})
+        self.assertFalse(any(e == HARVEST and i["body"]["firstName"] == "Jane" for e, i in fake.sent))
+        self.assertEqual(self.dropped(path)["Jane Doe"], "deleted by the user at the name approval")
+
+    def test_no_answer_at_the_name_approval_means_nothing_is_approved(self):
+        fake = FakeMonid(routes())
+        path = self.run_engine(fake, ask=answers(**dict(YES, **{"Names to approve": ""})))
+        self.assertEqual(self.sheet(path), [])
+        self.assertEqual(fake.count(SALES_NAV), 0)
+        self.assertEqual(self.dropped(path)["Jane Doe"], "not approved: no answer from the user")
+
+    # ---- G: wealth and fame --------------------------------------------------------------
+
+    def test_the_user_is_asked_for_wealth_and_fame_exclusions_at_the_name_approval(self):
+        def ask(question):
+            said.append(question)
+            if "Wealth and fame" in question:
+                return "exclude 1" if len(excluded) == 1 and not asked.append(1) and len(asked) == 1 else "none"
+            if "Names to approve" in question and not excluded:
+                excluded.append(question.splitlines()[1])
+            return next(a for word, a in YES.items() if word in question)
+        excluded, asked, said = [], [], []
+        fake = FakeMonid(routes())
+        path = self.run_engine(fake, ask=ask)
+        name = excluded[0].split(". ", 1)[1].split(",")[0]
+        self.assertEqual(self.dropped(path)[name], "excluded by the user for wealth or fame")
+        self.assertNotIn(name, {r[2] for r in self.sheet(path)})
+        self.assertIn("Sergey Brin, Paul Allen", next(q for q in said if "Wealth and fame" in q))
+
+    # ---- steps 5 and 6, H and I ----------------------------------------------------------
 
     def test_step_5_a_link_from_the_raw_files_is_free(self):
         fake = FakeMonid(routes())
         self.run_engine(fake)
-        self.assertFalse(any(e == HARVEST and i["body"]["firstName"] in ("Marc", "Alan") for e, i in fake.sent))
+        self.assertFalse(any(e in (HARVEST, PERSON) and "Alan" in json.dumps(i) for e, i in fake.sent))
+
+    def test_step_5_never_reads_links_from_step_6_replies(self):
+        namesake = routes()
+        namesake[3] = (HARVEST, '"firstName": "Jane"', found_profile("Jane", "Doe", "Nowhere Bio", "jane-doe-7"))
+        self.run_engine(FakeMonid(namesake))                 # step 6 refuses the namesake
+        path = self.run_engine(FakeMonid(namesake))          # next run: its saved reply is no step 5 link
+        self.assertFalse({r[2]: r[3] for r in self.sheet(path)}["Jane Doe"])       # listed, with no link
 
     def test_step_6_order_is_harvestapi_then_sales_navigator_and_apollo_only_with_a_domain(self):
         fake = FakeMonid(routes())
         self.run_engine(fake)
-        order = [e for e, i in fake.sent if "Roger" in json.dumps(i)]
-        self.assertEqual(order, [HARVEST, SALES_NAV])
+        self.assertEqual([e for e, i in fake.sent if "Roger" in json.dumps(i)], [HARVEST, SALES_NAV])
         self.assertIn((HARVEST, {"body": {"profileScraperMode": "Full", "firstName": "Roger", "lastName": "McIntyre",
                                           "strictSearch": True, "maxItems": 5}}), fake.sent)
         self.assertIn((SALES_NAV, {"body": {"query": "Roger S. McIntyre"}}), fake.sent)
         self.assertEqual(fake.count(APOLLO), 0)
 
+    def with_domain(self):
+        changed = routes()
+        changed[2] = (GOOGLE, "Paper X Paul Kudlow", {"title": "Paper X", "authors": [{"name": "Ann Lee", "domain": "lee.bio"}]})
+        return changed
+
     def test_step_6_apollo_is_called_when_the_domain_is_known(self):
-        with_domain = routes()
-        with_domain[2] = (GOOGLE, "Paper X Paul Kudlow", {"title": "Paper X", "authors": [{"name": "Ann Lee", "domain": "lee.bio"}]})
-        fake = FakeMonid(with_domain)
+        fake = FakeMonid(self.with_domain())
         self.run_engine(fake)
-        order = [e for e, i in fake.sent if "Ann" in json.dumps(i)]
-        self.assertEqual(order, [HARVEST, APOLLO, SALES_NAV])
+        self.assertEqual([e for e, i in fake.sent if "Ann" in json.dumps(i)], [HARVEST, APOLLO, SALES_NAV])
         self.assertIn((APOLLO, {"queryParams": {"name": "Ann Lee", "domain": "lee.bio"}}), fake.sent)
+
+    def test_price_never_decides_the_order_of_calls(self):
+        cheap_last = Tool("anyapi", "/linkedin.search_leads", 0.00001)
+        dear_first = Tool("apify", "/harvestapi/linkedin-profile-search-by-name", 9.0)
+        with mock.patch.object(engine_module, "SALES_NAVIGATOR", cheap_last), \
+                mock.patch.object(engine_module, "HARVEST", dear_first):
+            fake = FakeMonid(self.with_domain())
+            self.run_engine(fake, budget=1000)
+        self.assertEqual([e for e, i in fake.sent if "Ann" in json.dumps(i)], [HARVEST, APOLLO, SALES_NAV])
 
     def test_step_6_a_found_link_stops_before_the_later_tools(self):
         fake = FakeMonid(routes())
         self.run_engine(fake)
-        self.assertEqual([e for e, i in fake.sent if "Jane" in json.dumps(i)], [HARVEST])
+        self.assertEqual([e for e, i in fake.sent if "Jane" in json.dumps(i) or "jane" in json.dumps(i)], [HARVEST, PERSON])
 
     def test_step_6_on_a_rate_limit_the_person_moves_on_to_the_next_tool(self):
         on_next_tool = routes() + [(SALES_NAV, "Jane Doe", found_profile("Jane", "Doe", "University of Toronto", "jane-doe-7"))]
@@ -226,115 +315,106 @@ class Run(unittest.TestCase):
         self.assertEqual(rows["Jane Doe"], "https://www.linkedin.com/in/jane-doe-7")
         self.assertEqual([e for e, i in fake.sent if "Jane" in json.dumps(i)], [HARVEST, SALES_NAV])
 
+    def test_a_step_6_link_is_checked_with_everyinfra_person_profile(self):
+        fake = FakeMonid(routes())
+        self.run_engine(fake)
+        self.assertIn((PERSON, {"body": {"username": "https://www.linkedin.com/in/jane-doe-7"}}), fake.sent)
+        self.assertEqual(fake.count(PERSON), 1)              # only step 6 links are checked
+
+    def test_a_namesake_found_by_the_check_loses_the_link(self):
+        namesake = [r for r in routes() if r[0] != PERSON] + [
+            (PERSON, "jane-doe-7", {"experience": [{"companyName": "Acme Plumbing"}], "industry": "Construction"})]
+        fake = FakeMonid(namesake)
+        path = self.run_engine(fake)
+        self.assertFalse({r[2]: r[3] for r in self.sheet(path)}["Jane Doe"])       # no link any more
+        self.assertTrue(any(e["event"] == "link removed: a namesake" for e in self.log()))
+        self.assertEqual([e for e, i in fake.sent if "Jane" in json.dumps(i) or "jane" in json.dumps(i)],
+                         [HARVEST, PERSON, SALES_NAV])       # on to the next tool
+
+    def test_a_link_that_could_not_be_checked_does_not_count(self):
+        fake = FakeMonid(routes(), rate_limited=[(PERSON, "jane-doe-7")])
+        path = self.run_engine(fake, agents=FakeAgents(REVIEW, SEARCHES, check2={"Jane Doe": "no link"}))
+        self.assertNotIn("Jane Doe", {r[2] for r in self.sheet(path)})
+        self.assertEqual(self.dropped(path)["Jane Doe"], "final check (agents), check 2: no link; step 6 found a link "
+                                                         "but it could not be checked, so it does not count")
+
     def test_step_6_stops_at_30_linked(self):
-        recommenders = ["%s%sla %s%srton" % (a, b, a, b) for a in "BDFGHK" for b in "aeiou"]    # 30, linked in step 5
+        recommenders = ["%s%sla %s%srton" % (a, b, a, b) for a in "BDFGHK" for b in "aeiou"]    # 30 with their links
         fake = FakeMonid([(PROFILE, "paulkudlow", anyapi_profile()),
                           (HARVEST, '"firstName": "Paul"', full_profile(recommenders)),
                           (GOOGLE, "Paper X Paul Kudlow", {"title": "Paper X", "authors": ["Jane Doe", "John Roe"]})])
         path = self.run_engine(fake)
-        self.assertEqual(len(self.sheet(path)), 30)
+        self.assertEqual(len([r for r in self.sheet(path) if r[3]]), 30)
         self.assertFalse(any(e in (HARVEST, SALES_NAV) and "Jane" in json.dumps(i) for e, i in fake.sent))
         self.assertTrue(any(e["event"] == "link-finding stopped at 30 linked" for e in self.log()))
 
-    def test_step_3_a_recommendations_own_link_is_kept_and_never_paid_for(self):
-        profile = full_profile(papers=())
-        profile[0]["receivedRecommendations"][0]["givenByLink"] = "https://www.linkedin.com/in/wardmediadesign"
-        fake = FakeMonid([(PROFILE, "paulkudlow", anyapi_profile()), (HARVEST, '"firstName": "Paul"', profile)])
-        rows = self.sheet(self.run_engine(fake))
-        self.assertEqual([(r[2], r[3]) for r in rows], [("Marc Chodorow", "https://www.linkedin.com/in/wardmediadesign")])
-        self.assertFalse(any("Marc" in json.dumps(i) for _, i in fake.sent))
-
-    def test_step_3_a_list_is_kept_only_for_its_own_kind_of_entry_and_with_its_title(self):
-        other_paper = routes()
-        other_paper[2] = (GOOGLE, "Paper X Paul Kudlow", {"results": [
-            {"title": "Another Paper", "authors": ["Ann Lee"]},
-            {"title": "Paper X", "inventors": ["Bo Chen"], "team": ["Cy Young"]}]})
-        self.run_engine(FakeMonid(other_paper))
-        why = {e["found_as"]: e["why"] for e in self.log() if e["event"] == "name dropped"}
-        self.assertEqual(why["Ann Lee"], "the list is not with the entry's title")
-        self.assertEqual(why["Bo Chen"], "a inventor list that is not for a patent entry")
-        self.assertEqual(why["Cy Young"], "the reply gives no company")
-        self.assertFalse(any(name in q for q in self.ask.asked for name in ("Ann Lee", "Bo Chen", "Cy Young")))
-
-    def test_step_3_the_ai_answer_to_the_entrys_question_needs_no_title(self):
-        ai = routes() + [(AI_MODE, 'publication \\"Paper X\\"', {"text_blocks": [{"snippet": "Co-authors: Ann Lee, Bo Chen"}]})]
-        self.run_engine(FakeMonid(ai))
-        self.assertIn("Ann Lee (paper)", self.ask.asked[2])
-
-    def test_step_5_never_reads_links_from_step_6_replies(self):
-        namesake = routes()
-        namesake[3] = (HARVEST, '"firstName": "Jane"', found_profile("Jane", "Doe", "Nowhere Bio", "jane-doe-7"))
-        self.run_engine(FakeMonid(namesake))                 # step 6 refuses the namesake
-        path = self.run_engine(FakeMonid(namesake))          # next run: its saved reply is no step 5 link
-        self.assertNotIn("Jane Doe", {r[2] for r in self.sheet(path)})
-
-    def test_no_profile_is_logged_and_said_at_the_final_gate(self):
-        fake = FakeMonid([(PROFILE, "paulkudlow", anyapi_profile()),
-                          (HARVEST, '"firstName": "Paul"', full_profile(slug="paul-kudlow-999"))])
-        self.run_engine(fake)
-        self.assertIn({"event": "no profile", "investor": "Paul Kudlow"}, self.log())
-        self.assertIn("1 investors with no profile", self.ask.asked[-1])
-
-    def test_a_rate_limited_source_call_waits_what_monid_names_and_is_sent_again(self):
-        fake = FakeMonid(routes(), limited_once=[(PROFILE, "paulkudlow", 5), (PROFILE, "paulkudlow", 7)])
-        path = self.run_engine(fake)
-        self.assertEqual((fake.count(PROFILE), self.slept), (3, [5, 7]))
-        self.assertEqual(len(self.sheet(path)), 3)
-
-    def test_a_rate_limit_wait_past_the_bell_is_not_waited(self):
-        fake = FakeMonid(routes(), limited_once=[(PROFILE, "paulkudlow", 39166)])
-        self.run_engine(fake, bell=100)
-        self.assertEqual((fake.count(PROFILE), self.slept), (1, []))
-
-    # ---- step 7 --------------------------------------------------------------------------
+    # ---- C and step 7 --------------------------------------------------------------------
 
     def other_source_calls(self, fake):
         return [(e, i) for e, i in fake.sent if "Paul Kudlow TrendMD" in json.dumps(i)
                 or "Paul Kudlow co-founded" in json.dumps(i)]
 
-    def test_step_7_runs_for_9_or_fewer_warm_paths_with_the_same_four_tools(self):
+    def test_step_7_an_agent_writes_the_searches_and_the_four_tools_run_them(self):
         fake = FakeMonid(routes())
         self.run_engine(fake)
+        self.assertEqual(self.agents.items["step7_searches"],
+                         [{"id": "i1", "investor": "Paul Kudlow", "firm": "TrendMD", "linkedin": PAUL["linkedin"]}])
         self.assertEqual(sorted({e for e, _ in self.other_source_calls(fake)}), sorted([GOOGLE, OVERVIEW, AI_MODE, DDG]))
         self.assertEqual(len(self.other_source_calls(fake)), 8)
+        self.assertIn("step8_names", self.agents.items)      # their names are reviewed by agents too
 
     def test_step_7_runs_at_exactly_9_and_is_skipped_at_10(self):
         for count, expected in ((9, 8), (10, 0)):
             self.calls = tempfile.mkdtemp()
+            self.out = tempfile.mkdtemp()
             recommenders = ["%sala %sarton" % (c, c) for c in "BDFGHKLMNP"[:count]]
             fake = FakeMonid([(PROFILE, "paulkudlow", anyapi_profile()),
                               (HARVEST, '"firstName": "Paul"', full_profile(recommenders, papers=()))])
             self.run_engine(fake)
             self.assertEqual(len(self.other_source_calls(fake)), expected, count)
+            self.assertEqual("step7_searches" in self.agents.items, count == 9)
 
-    # ---- the run rules -------------------------------------------------------------------
+    def test_a_list_the_template_cannot_use_is_on_the_dropped_sheet(self):
+        other = routes()
+        other[2] = (GOOGLE, "Paper X Paul Kudlow", {"title": "Paper X", "inventors": ["Bo Chen"], "team": ["Cy Young"]})
+        dropped = self.dropped(self.run_engine(FakeMonid(other)))
+        self.assertEqual(dropped["Bo Chen"], "a inventor list that is not for a patent entry: no title for the template")
+        self.assertEqual(dropped["Cy Young"], "the reply gives no company for the outreach template")
 
-    def test_saved_replies_are_reused_in_the_next_run_and_nothing_is_sent_twice(self):
-        first = FakeMonid(routes(), charges={HARVEST: 0.04})
-        self.run_engine(first)
+    # ---- D, E and the run rules ----------------------------------------------------------
+
+    def test_saved_replies_are_reused_under_a_new_out_folder_and_nothing_is_paid_twice(self):
+        self.run_engine(FakeMonid(routes(), charges={HARVEST: 0.04}))
+        self.out = tempfile.mkdtemp()                        # a new --out, the same --calls
         second = FakeMonid(routes(), charges={HARVEST: 0.04})
-        path = self.run_engine(second)
+        self.assertEqual(len(self.sheet(self.run_engine(second))), 4)
         self.assertEqual(second.sent, [])
-        self.assertEqual({r[2] for r in self.sheet(path)}, {"Marc Chodorow", "Jane Doe", "Alan Turing"})
         self.assertIn("Spent $0.00 of $10.00", self.ask.asked[-1])
+        self.assertNotIn("Saved replies: 0 in", self.ask.asked[0])
 
-    def test_saved_replies_in_their_own_folder_are_reused_under_a_new_out_folder(self):
-        self.run_engine(FakeMonid(routes()))
-        self.out = tempfile.mkdtemp()                    # a new --out, the same --calls
-        second = FakeMonid(routes())
-        self.assertEqual(len(self.sheet(self.run_engine(second))), 3)
-        self.assertEqual(second.sent, [])
-        self.assertIn("saved replies found in " + self.calls, self.ask.asked[1])
-        self.assertNotIn(" 0 saved replies", self.ask.asked[1])
+    def test_replies_saved_by_the_8_dec_runs_are_reused(self):
+        os.mkdir(os.path.join(self.old, "replies"))
+        with open(os.path.join(self.old, "ledger.jsonl"), "w") as f:
+            f.write(json.dumps({"ev": "asked", "key": "k1", "tool": "anyapi:/linkedin.profile",
+                                "input": {"body": {"url": PAUL["linkedin"]}}}) + "\n")
+            f.write(json.dumps({"ev": "answered", "key": "k1", "reply": "replies/k1.r.json", "status": "COMPLETED"}) + "\n")
+        with open(os.path.join(self.old, "replies", "k1.r.json"), "w") as f:
+            json.dump({"status": "COMPLETED", "output": anyapi_profile()}, f)
+        fake = FakeMonid(routes())
+        self.assertEqual(len(self.sheet(self.run_engine(fake))), 4)
+        self.assertEqual(fake.count(PROFILE), 0)
+        self.assertIn("1 from the 8 Dec runs", self.ask.asked[0])
 
-    def test_the_command_line(self):
-        with self.assertRaises(SystemExit):
-            cli.main(["run", "--investors", self.investors, "--budget", "5", "--bell", "2026-12-08T16:00:00",
-                      "--out", self.out, "--calls", self.calls])          # a bell with no time zone
-        with self.assertRaises(SystemExit):
-            cli.main(["run", "--investors", self.investors, "--budget", "5", "--bell", "2026-12-08T16:00:00+00:00",
-                      "--out", self.out])                                 # no folder of saved replies
-        self.assertEqual(cli.bell_time("2026-12-08T16:00:00+00:00"), cli.bell_time("2026-12-08T17:00:00+01:00"))
+    def test_a_rate_limited_source_call_waits_what_monid_names_and_is_sent_again(self):
+        fake = FakeMonid(routes(), limited_once=[(PROFILE, "paulkudlow", 5), (PROFILE, "paulkudlow", 7)])
+        path = self.run_engine(fake)
+        self.assertEqual((fake.count(PROFILE), self.slept), (3, [5, 7]))
+        self.assertEqual(len(self.sheet(path)), 4)
+
+    def test_a_rate_limit_wait_past_the_bell_is_not_waited(self):
+        fake = FakeMonid(routes(), limited_once=[(PROFILE, "paulkudlow", 39166)])
+        self.run_engine(fake, bell=100)
+        self.assertEqual((fake.count(PROFILE), self.slept), (1, []))
 
     def test_after_the_bell_no_new_calls(self):
         fake = FakeMonid(routes())
@@ -353,17 +433,63 @@ class Run(unittest.TestCase):
                                   (HARVEST, '"firstName": "Paul"', full_profile((), papers))])
         approved = make()
         self.run_engine(approved)
-        stop_questions = [q for q in self.ask.asked if "stopped" in q]
-        self.assertEqual(len(stop_questions), 4)                                  # each search tool, once
-        self.assertTrue(all("calls with 0 names" in q for q in stop_questions))
+        self.assertEqual(len(self.asked("stopped")), 4)                           # each search tool, once
+        self.assertTrue(all("calls with 0 names" in q for q in self.asked("stopped")))
         self.assertEqual(approved.count(GOOGLE), 25 + 2)                          # count reset: every call goes out
 
-        self.calls = tempfile.mkdtemp()
-        refuse = answers(**dict(YES, stopped="no"))
+        self.calls, self.out = tempfile.mkdtemp(), tempfile.mkdtemp()
         fake = make()
-        self.run_engine(fake, ask=refuse)
-        self.assertEqual(len([q for q in refuse.asked if "stopped" in q]), 4)
+        self.run_engine(fake, ask=answers(**dict(YES, stopped="no")))
+        self.assertEqual(len(self.asked("stopped")), 4)
         self.assertLess(fake.count(GOOGLE), 25 + 2)                               # stays stopped: step 7 not sent
+
+    # ---- F: a code change during the run -------------------------------------------------
+
+    def changing_code(self):
+        looks = []
+
+        def fingerprint():
+            looks.append(1)
+            return "code at start" if len(looks) < 3 else "changed code"
+        return fingerprint
+
+    def test_a_mid_run_code_change_is_applied_only_after_the_user_types_approve(self):
+        restarts = []
+        ask = answers(**dict({"code changed": "Approve"}, **YES))
+        self.run_engine(FakeMonid(routes()), ask=ask, fingerprint=self.changing_code(),
+                        restart=lambda: restarts.append(1))
+        question = self.asked("code changed")[0]
+        self.assertEqual(len(restarts), 1)
+        for lost in ("Lost: the budget signature", "spend count ($0.00 spent", "names approved", "call-type stop counts",
+                     "no call is in flight", "every saved reply and agent verdict file is kept"):
+            self.assertIn(lost, question)
+
+    def test_any_other_answer_keeps_the_code_frozen_and_is_asked_once(self):
+        restarts = []
+        ask = answers(**dict({"code changed": "approve it later"}, **YES))
+        path = self.run_engine(FakeMonid(routes()), ask=ask, fingerprint=self.changing_code(),
+                               restart=lambda: restarts.append(1))
+        self.assertEqual((restarts, len(self.asked("code changed"))), ([], 1))
+        self.assertEqual(len(self.sheet(path)), 4)
+
+    def test_unchanged_code_asks_nothing(self):
+        self.run_engine(FakeMonid(routes()))
+        self.assertEqual(self.asked("code changed"), [])
+
+    def test_the_code_fingerprint_follows_the_files_on_disk(self):
+        self.assertEqual(cli.code_fingerprint(), cli.code_fingerprint())
+        self.assertEqual(len(cli.code_fingerprint()), 64)
+
+    # ---- the command line ----------------------------------------------------------------
+
+    def test_the_command_line(self):
+        with self.assertRaises(SystemExit):
+            cli.main(["run", "--investors", self.investors, "--budget", "5", "--bell", "2026-12-08T16:00:00",
+                      "--out", self.out, "--calls", self.calls])          # a bell with no time zone
+        with self.assertRaises(SystemExit):
+            cli.main(["run", "--investors", self.investors, "--budget", "5", "--bell", "2026-12-08T16:00:00+00:00",
+                      "--out", self.out])                                 # no folder of saved replies
+        self.assertEqual(cli.bell_time("2026-12-08T16:00:00+00:00"), cli.bell_time("2026-12-08T17:00:00+01:00"))
 
 
 if __name__ == "__main__":

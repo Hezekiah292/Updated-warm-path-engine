@@ -93,5 +93,20 @@ class Step6PaidMatchRule(unittest.TestCase):
         self.assertIsNone(links.counted_link("Jane Doe", self.EVIDENCE, {"person": {"name": "Jane Doe", "linkedin_url": None}}))
 
 
+class CheckOfAStep6Link(unittest.TestCase):
+    EVIDENCE = "Paper X by Jane Doe, University of Toronto, on neuroscience"
+
+    def test_employer_school_or_field_in_the_evidence_is_the_same_person(self):
+        self.assertTrue(links.same_person(self.EVIDENCE, {"experience": [{"companyName": "University of Toronto"}]}))
+        self.assertTrue(links.same_person(self.EVIDENCE, {"education": [{"schoolName": "University of Toronto"}]}))
+        self.assertTrue(links.same_person(self.EVIDENCE, {"industry": "Neuroscience"}))
+
+    def test_none_of_them_in_the_evidence_is_a_namesake(self):
+        profile = {"experience": [{"companyName": "Acme Plumbing"}], "industry": "Construction",
+                   "education": [{"schoolName": "Ohio State"}]}
+        self.assertFalse(links.same_person(self.EVIDENCE, profile))
+        self.assertFalse(links.same_person(self.EVIDENCE, None))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -98,7 +98,28 @@ def counted_link(person_name, evidence, output):
     for r in results(output):
         if words(r["name"]) != words(person_name):
             continue
-        if any(re.search(r"(?<!\w)" + re.escape(" ".join(norm(o).split())) + r"(?!\w)", proof)
-               for o in r["orgs"]):
+        if any(_appears(org, proof) for org in r["orgs"]):
             good.setdefault(r["link"].lower(), r["link"])
     return list(good.values())[0] if len(good) == 1 else None
+
+
+# ---- the check of a step 6 link ----------------------------------------------------------
+
+FIELD_KEYS = {"industry", "field", "fieldofstudy", "headline"}
+
+
+def same_person(evidence, profile_output):
+    """Does the profile behind a found link fit the person's source evidence? True when an
+    employer, school or field of the profile appears in the evidence; False means a namesake."""
+    proof = " ".join(norm(evidence).split())
+    facts = set(_orgs(profile_output))
+    for d in dicts_in(profile_output):
+        for key, value in d.items():
+            if re.sub(r"[^a-z]", "", key.lower()) in FIELD_KEYS and isinstance(value, str):
+                facts.add(value.strip())
+    return any(_appears(fact, proof) for fact in facts)
+
+
+def _appears(fact, proof):
+    phrase = " ".join(norm(fact).split())
+    return len(phrase) >= 3 and re.search(r"(?<!\w)" + re.escape(phrase) + r"(?!\w)", proof) is not None

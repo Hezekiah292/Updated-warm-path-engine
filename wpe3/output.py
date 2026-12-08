@@ -1,80 +1,40 @@
-"""Step 9 (final check), step 10 (outreach columns from templates), step 11 (final file)."""
-import json
+"""Step 9 (two agent checks), step 10 (outreach columns from templates), step 11 (final file)."""
 import re
 
 from openpyxl import Workbook
 
-from . import names
+from . import agents
 
 COLUMNS = ["Investor", "Investor LinkedIn", "Warm path", "Warm path LinkedIn", "Source type",
            "Hook", "Opener", "Strength"]
+DROPPED_COLUMNS = ["Investor", "Name", "Reason"]
 
 
 # ---- step 9 ------------------------------------------------------------------------------
 
-LINK_STEPS = ("recommendation", "step 5", "step 6")
-ECHOED = {"search_parameters", "search_metadata", "query", "q", "prompt", "input", "page_title",
-          "original_url", "pagination", "navigation"}     # where a reply repeats our own search
-
-
-def final_check(people, replies):
-    """Split the people into (kept, dropped). A row is dropped if any check fails; each dropped
-    row gets its reason in "dropped". `replies` are the saved replies as (key, output)."""
-    together = named_together(people, replies)
-    kept, dropped, seen = [], [], set()
-    for i, p in enumerate(people):
-        name_key = (p["investor"], names.norm(p["name"]))
-        link_key = (p["investor"], p["link"].lower())
-        if not names.valid_name(p["name"]):
-            why = "the name fails the step 4 rules"
-        elif names.is_investor(p["name"], p["investor"]):
-            why = "it is the investor"
-        elif i not in together:
-            why = "no saved reply contains both the person's and the investor's names"
-        elif not p["link"] or p["link_from"] not in LINK_STEPS:
-            why = "no link passed step 5 or step 6"
-        elif name_key in seen or link_key in seen:
-            why = "duplicate"
-        elif missing_part(p):
-            why = "the outreach template cannot be filled: " + missing_part(p)
+def final_check(people, tasks, store):
+    """Two separate agent checks over all rows. A row is removed only per their verdicts.
+    Returns (kept, removed); each removed row has its reason in "removed"."""
+    items = [{"id": "r%d" % i, "investor": p["investor"], "investor_linkedin": p["investor_linkedin"],
+              "name": p["name"], "name_as_found": p["found_as"], "link": p["link"],
+              "link_from": p["link_from"], "link_note": p.get("link_note", ""), "source_type": p["type"],
+              "tie_quote": p.get("tie_quote") or p.get("quote") or "",
+              "reply_files": [store.path(key) for key in p["sources"]]}
+             for i, p in enumerate(people, 1)]
+    waiting = [tasks.write("step9_check%d" % n, agents.FINAL_CHECK % n, items) for n in (1, 2)]
+    checks = [tasks.verdicts(w, agents.check_verdict) for w in waiting]
+    kept, removed = [], []
+    for item, p in zip(items, people):
+        why = ["check %d: %s" % (n, check[item["id"]]["reason"]) for n, check in enumerate(checks, 1)
+               if check[item["id"]]["verdict"] == "remove"]
+        if why:
+            removed.append(dict(p, removed="final check (agents), " + "; ".join(why)))
         else:
-            seen.update((name_key, link_key))
             kept.append(p)
-            continue
-        dropped.append(dict(p, dropped=why))
-    return kept, dropped
+    return kept, removed
 
 
-def named_together(people, replies):
-    """The positions of the people for whom one saved reply contains both names, each as a
-    phrase. The investor's own profile reply is the investor's by itself."""
-    proven = set()
-    for key, reply_output in replies:
-        text = " ".join(names.norm(json.dumps(without_echo(reply_output), ensure_ascii=False)).split())
-        in_reply = set(re.findall(r"[^\W\d_]+", text))
-        for i, p in enumerate(people):
-            if i in proven or names.words(p["name"])[-1] not in in_reply:
-                continue
-            if not (has_phrase(text, p["name"]) or has_phrase(text, p["found_as"])):
-                continue
-            if key == p.get("profile") or any(has_phrase(text, n) for n in p["investor_known_as"]):
-                proven.add(i)
-    return proven
-
-
-def without_echo(data):
-    """A reply without the fields that only repeat our own search."""
-    if isinstance(data, dict):
-        return {k: without_echo(v) for k, v in data.items() if k not in ECHOED}
-    if isinstance(data, list):
-        return [without_echo(v) for v in data]
-    return data
-
-
-def has_phrase(text, name):
-    phrase = " ".join(names.norm(name).split())
-    return re.search(r"(?<!\w)" + re.escape(phrase) + r"(?!\w)", text) is not None
-
+# ---- step 10 -----------------------------------------------------------------------------
 
 def missing_part(p):
     """The part of this row's template that the reply did not give, or None."""
@@ -85,21 +45,9 @@ def missing_part(p):
     return None if p.get("role") and p.get("company") else "no role or company"
 
 
-# ---- step 10 -----------------------------------------------------------------------------
-
 def first_sentence(quote):
     m = re.match(r"\s*(.+?[.!?])(\s|$)", quote, re.S)
     return (m.group(1) if m else quote).strip()
-
-
-def hook(p):
-    if p["type"] == "recommendation":
-        return first_sentence(p.get("quote", ""))
-    if p["type"] == "paper":
-        return "Co-authored '%s'%s" % (p["title"], _brackets(p["journal"], p["year"]))
-    if p["type"] == "patent":
-        return "Co-inventor on '%s'%s" % (p["title"], _brackets(p["number"]))
-    return "%s at %s with %s" % (p["role"], p["company"], p["investor"])
 
 
 def _brackets(*parts):
@@ -108,8 +56,32 @@ def _brackets(*parts):
     return " (%s)" % ", ".join(known) if known else ""
 
 
+def hook(p):
+    if p["type"] == "recommendation":
+        return first_sentence(p["quote"])
+    if p["type"] == "paper":
+        return "Co-authored '%s'%s" % (p["title"], _brackets(p["journal"], p["year"]))
+    if p["type"] == "patent":
+        return "Co-inventor on '%s'%s" % (p["title"], _brackets(p["number"]))
+    return "%s at %s with %s" % (p["role"], p["company"], p["investor"])
+
+
 def opener(p):
-    return "I saw that you " + hook(p)
+    """The first line to the warm path, written so that it reads naturally."""
+    investor = p["investor"]
+    if p["type"] == "recommendation" and p.get("wrote") == "investor":
+        return "I saw %s wrote on your LinkedIn that %s" % (investor, hook(p))
+    if p["type"] == "recommendation":
+        return "I saw you wrote on %s's LinkedIn that %s" % (investor, hook(p))
+    if p["type"] == "paper":
+        return "I saw you co-authored '%s'%s with %s" % (
+            p["title"], _brackets(p["journal"], p["year"]), investor)
+    if p["type"] == "patent":
+        return "I saw you are a co-inventor on '%s'%s with %s" % (
+            p["title"], _brackets(p["number"]), investor)
+    if p["role"] == "Co-founder":
+        return "I saw you co-founded %s with %s" % (p["company"], investor)
+    return "I saw you were on the team at %s with %s" % (p["company"], investor)
 
 
 def strength(p):
@@ -127,12 +99,17 @@ def rows(kept):
              hook(p), opener(p), strength(p)] for p in kept]
 
 
-def write_sheet(path, kept):
-    """One spreadsheet with the warm paths and their columns."""
+def write_sheet(path, kept, dropped):
+    """One spreadsheet: the warm paths with their columns, and a "Dropped" sheet listing
+    every removed row and the reason."""
     book = Workbook()
     sheet = book.active
     sheet.title = "Warm paths"
     sheet.append(COLUMNS)
     for row in rows(kept):
         sheet.append(row)
+    gone = book.create_sheet("Dropped")
+    gone.append(DROPPED_COLUMNS)
+    for d in dropped:
+        gone.append([d["investor"], d["name"], d["reason"]])
     book.save(path)

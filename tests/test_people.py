@@ -34,9 +34,11 @@ class Step2Profile(unittest.TestCase):
 class Step3People(unittest.TestCase):
     def test_recommendations_name_link_and_quote_straight_from_the_reply(self):
         recs = people.recommendations(PROFILE)
-        self.assertEqual(recs[0], {"name": "Marc Chodorow", "link": "https://www.linkedin.com/in/marc-chodorow-853393",
-                                   "quote": "Paul is a great builder. He ships."})
-        self.assertEqual(recs[1]["name"], "Hing W.")
+        self.assertEqual((recs[0]["name"], recs[0]["link"], recs[0]["quote"], recs[0]["wrote"]),
+                         ("Marc Chodorow", "https://www.linkedin.com/in/marc-chodorow-853393",
+                          "Paul is a great builder. He ships.", "person"))
+        self.assertEqual((recs[1]["name"], recs[1]["wrote"]), ("Hing W.", "investor"))
+        self.assertIn("Marc Chodorow", recs[0]["around"])
 
     def test_entries_are_papers_patents_projects_and_awards(self):
         found = people.entries(PROFILE)

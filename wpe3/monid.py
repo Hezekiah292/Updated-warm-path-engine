@@ -19,7 +19,7 @@ POLL_SECONDS = 2
 POLL_TIMES = 300         # then the run is left as sent with no reply: never sent twice
 
 Tool = namedtuple("Tool", "provider endpoint price")
-Reply = namedtuple("Reply", "key output sent")
+Reply = namedtuple("Reply", "key output sent")     # sent: this run sent the call to Monid
 
 
 class NoCall(Exception):
@@ -40,23 +40,38 @@ def tool_id(tool):
 
 # ---- the real transport ------------------------------------------------------------------
 
-def https_transport(provider, endpoint, tool_input, request=None, sleep=time.sleep):
-    """Send one call to Monid over HTTPS and return its final reply. The key is never printed.
-    Only a refusal of the first request means Monid did not run the call."""
-    request = request or _request
-    reply = request("POST", "/v1/run",
-                    {"provider": provider, "endpoint": endpoint, "input": tool_input})
-    polls = 0
-    while reply.get("runId") and reply.get("status") not in FINAL:
-        if polls == POLL_TIMES:
-            raise TimeoutError("the run did not finish")
-        polls += 1
-        sleep(POLL_SECONDS)
-        try:
-            reply = request("GET", "/v1/runs/" + reply["runId"])
-        except (NoCall, OSError):
-            pass                              # the run is accepted: keep asking for its reply
-    return reply
+class Monid:
+    """Monid over HTTPS. The key comes from MONID_API_KEY and is never printed."""
+
+    def __init__(self, request=None, sleep=time.sleep):
+        self.request, self.sleep = request or _request, sleep
+
+    def send(self, provider, endpoint, tool_input, on_run=lambda run_id: None):
+        """Send one call and return its final reply. `on_run` gets the run's id as soon as
+        Monid accepts the call. Only a refusal of this first request means it did not run."""
+        reply = self.request("POST", "/v1/run",
+                             {"provider": provider, "endpoint": endpoint, "input": tool_input})
+        if reply.get("runId"):
+            on_run(reply["runId"])
+        return self._final(reply)
+
+    def record(self, run_id):
+        """Ask Monid for a run's record (its final reply, with what it charged)."""
+        return self._final({"runId": run_id})
+
+    def _final(self, reply):
+        polls = 0
+        while reply.get("runId") and reply.get("status") not in FINAL:
+            if polls == POLL_TIMES:
+                raise TimeoutError("the run did not finish")
+            if polls:
+                self.sleep(POLL_SECONDS)
+            polls += 1
+            try:
+                reply = dict(self.request("GET", "/v1/runs/" + reply["runId"]), runId=reply["runId"])
+            except (NoCall, OSError):
+                pass                          # the run is accepted: keep asking for its reply
+        return reply
 
 
 def _request(method, path, payload=None):
@@ -91,50 +106,97 @@ class Refused(NoCall):
 
 # ---- saved replies -----------------------------------------------------------------------
 
-class Store:
-    """Every call is saved (tool + exact input = key) with its reply, across runs."""
+def call_key(tool, tool_input):
+    """Tool + exact input = key."""
+    exact = tool_id(tool) + "\n" + json.dumps(tool_input, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(exact.encode()).hexdigest()
+
+
+class OldCalls:
+    """The saved replies of the 8 Dec runs (ledger.jsonl plus replies/), read only."""
 
     def __init__(self, folder):
         self.folder = folder
+        self.reply_file, self.run_id = {}, {}        # our key -> reply file / last run id
+        theirs = {}                                  # their key -> our key
+        try:
+            ledger = open(os.path.join(folder, "ledger.jsonl"), encoding="utf-8")
+        except FileNotFoundError:
+            return
+        with ledger:
+            for line in ledger:
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                kind, key = event.get("ev"), event.get("key")
+                if kind == "asked" and ":" in str(event.get("tool")) and "input" in event:
+                    provider, endpoint = event["tool"].split(":", 1)
+                    theirs[key] = call_key(Tool(provider, endpoint, 0), event["input"])
+                elif (kind == "answered" and key in theirs and event.get("reply")
+                      and event.get("status") == "COMPLETED"):      # others: Monid is asked (E)
+                    self.reply_file[theirs[key]] = event["reply"]
+                elif kind == "posted" and key in theirs and event.get("run_id"):
+                    self.run_id[theirs[key]] = event["run_id"]
+
+    def reply(self, key):
+        if key not in self.reply_file:
+            return None
+        try:
+            with open(os.path.join(self.folder, self.reply_file[key]), encoding="utf-8") as f:
+                return json.load(f)
+        except (FileNotFoundError, ValueError):
+            return None
+
+
+class Store:
+    """Every call is saved (tool + exact input = key) with its reply, across runs."""
+
+    def __init__(self, folder, old=None):
+        self.folder, self.old = folder, old
         os.makedirs(folder, exist_ok=True)
 
-    @staticmethod
-    def key(tool, tool_input):
-        exact = tool_id(tool) + "\n" + json.dumps(tool_input, sort_keys=True, ensure_ascii=False)
-        return hashlib.sha256(exact.encode()).hexdigest()
-
-    def _path(self, key, kind):
+    def path(self, key, kind="json"):
         return os.path.join(self.folder, key + "." + kind)
 
     def get(self, key):
+        """The saved reply: ours, or the 8 Dec one (then kept with ours too)."""
         try:
-            with open(self._path(key, "json"), encoding="utf-8") as f:
+            with open(self.path(key), encoding="utf-8") as f:
                 return json.load(f)["reply"]
         except FileNotFoundError:
-            return None
+            reply = self.old.reply(key) if self.old else None
+            if reply is not None:
+                self.save(key, None, None, reply)
+            return reply
 
-    def kind(self, key):
-        """What the saved call was for: "source" (steps 2, 3, 7) or "link" (step 6)."""
-        with open(self._path(key, "json"), encoding="utf-8") as f:
-            return json.load(f)["kind"]
-
-    def save(self, key, tool, tool_input, reply, kind):
-        saved = {"tool": tool_id(tool), "input": tool_input, "kind": kind, "reply": reply}
-        with open(self._path(key, "tmp"), "w", encoding="utf-8") as f:
+    def save(self, key, tool, tool_input, reply):
+        saved = {"tool": tool_id(tool) if tool else None, "input": tool_input, "reply": reply}
+        with open(self.path(key, "tmp"), "w", encoding="utf-8") as f:
             json.dump(saved, f, ensure_ascii=False)
-        os.replace(self._path(key, "tmp"), self._path(key, "json"))
+        os.replace(self.path(key, "tmp"), self.path(key))
 
-    def was_sent(self, key):
-        return os.path.exists(self._path(key, "sent"))
-
-    def mark_sent(self, key):
-        open(self._path(key, "sent"), "w").close()
+    def mark_sent(self, key, run_id=None):
+        """Note that the call went out, and its run id once Monid gives one."""
+        with open(self.path(key, "sent"), "w", encoding="utf-8") as f:
+            json.dump({"runId": run_id}, f)
 
     def unmark_sent(self, key):
-        os.remove(self._path(key, "sent"))
+        os.remove(self.path(key, "sent"))
 
-    def keys(self):
-        return sorted(n[:-5] for n in os.listdir(self.folder) if n.endswith(".json"))
+    def open_run(self, key):
+        """The run id of a call that went out and has no saved reply; None when there is none."""
+        try:
+            with open(self.path(key, "sent"), encoding="utf-8") as f:
+                return json.load(f).get("runId")
+        except (FileNotFoundError, ValueError):
+            return self.old.run_id.get(key) if self.old else None
+
+    def sent_before(self, key):
+        return os.path.exists(self.path(key, "sent"))
+
+    def count(self):
+        return sum(1 for n in os.listdir(self.folder) if n.endswith(".json"))
 
     def text(self, key):
         """The reply's output as text, as the raw file holds it."""
@@ -256,20 +318,18 @@ class Stops:
 # ---- the client --------------------------------------------------------------------------
 
 class Client:
-    def __init__(self, store, budget, stops, bell, transport=https_transport, now=time.time,
-                 on_save=None, log=None):
+    def __init__(self, store, budget, stops, bell, monid, now=time.time, log=None):
         self.store, self.budget, self.stops = store, budget, stops
-        self.bell, self.transport, self.now = bell, transport, now
-        self.on_save = on_save or (lambda key, kind: None)
+        self.bell, self.monid, self.now = bell, monid, now
         self.log = log or (lambda event, **facts: None)
+        self.sent_again_blind = 0    # calls sent again because Monid gave no run id to ask about
         self.in_flight = {}          # key -> Event, for a call that is out right now
         self.lock = threading.Lock()
 
-    def call(self, tool, tool_input, kind="source"):
-        """Return the reply for this exact call. A saved reply is reused free and never sent
-        twice. Raises NoCall when the call is not made. `kind` says what the call is for:
-        "source" (steps 2, 3, 7) or "link" (step 6)."""
-        key = self.store.key(tool, tool_input)
+    def call(self, tool, tool_input):
+        """Return the reply for this exact call. A saved reply is reused free; a call with the
+        same tool and input is never paid twice. Raises NoCall when the call is not made."""
+        key = call_key(tool, tool_input)
         with self.lock:
             other = self.in_flight.get(key)
             if other is None:
@@ -281,17 +341,17 @@ class Client:
                 raise NoCall("the same call gave no reply")
             return Reply(key, saved.get("output"), False)
         try:
-            return self._call(key, tool, tool_input, kind)
+            return self._call(key, tool, tool_input)
         finally:
             with self.lock:
                 self.in_flight.pop(key).set()
 
-    def _call(self, key, tool, tool_input, kind):
+    def _call(self, key, tool, tool_input):
         saved = self.store.get(key)
+        if saved is None:
+            saved = self.paid_before(key, tool, tool_input)
         if saved is not None:
             return Reply(key, saved.get("output"), False)
-        if self.store.was_sent(key):
-            raise NoCall("sent before with no reply saved: never sent twice")
         if self.now() >= self.bell:
             raise NoCall("bell: no new calls")
         if not self.stops.allow(tool):
@@ -302,7 +362,8 @@ class Client:
             raise NoCall("bell: no new calls")
         self.store.mark_sent(key)
         try:
-            reply = self.transport(tool.provider, tool.endpoint, tool_input)
+            reply = self.monid.send(tool.provider, tool.endpoint, tool_input,
+                                    on_run=lambda run_id: self.store.mark_sent(key, run_id))
         except (RateLimited, Refused):
             self.store.unmark_sent(key)       # Monid did not run it
             self.budget.settle(tool, held)
@@ -314,6 +375,24 @@ class Client:
         if charge is None:
             self.log("reply states no charge", tool=tool_id(tool))
         self.budget.settle(tool, held, charge)
-        self.store.save(key, tool, tool_input, reply, kind)
-        self.on_save(key, kind)
+        self.store.save(key, tool, tool_input, reply)
         return Reply(key, reply.get("output"), True)
+
+    def paid_before(self, key, tool, tool_input):
+        """A call that went out earlier and has no saved reply: ask Monid for that run's
+        record. If it was charged, its reply is used; if not, None and the call is sent again."""
+        run_id = self.store.open_run(key)
+        if not run_id:
+            if self.store.sent_before(key):   # Monid cannot be asked without a run id
+                with self.lock:
+                    self.sent_again_blind += 1
+                self.log("sent before, no run id from Monid, sent again", tool=tool_id(tool))
+            return None
+        try:
+            record = self.monid.record(run_id)
+        except Exception as error:
+            raise NoCall("Monid gave no record for the earlier run: " + type(error).__name__) from None
+        if not charge_of(record):
+            return None
+        self.store.save(key, tool, tool_input, record)
+        return record

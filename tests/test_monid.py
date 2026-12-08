@@ -1,19 +1,29 @@
+import json
+import os
 import tempfile
 import threading
 import time
 import unittest
 
 from tests.fake import FakeMonid, answers
-from wpe3.monid import (Budget, Client, NoCall, RateLimited, Refused, Stops, Store, Tool, charge_of,
-                        https_transport)
+from wpe3.monid import (Budget, Client, Monid, NoCall, OldCalls, RateLimited, Refused, Stops, Store, Tool,
+                        call_key, charge_of)
 
 PAID = Tool("apify", "/paid", 1.0)
 FREE = Tool("litescrape", "/free", 0.5)
 
 
-def client(fake, budget=100, ask=None, bell=10, now=lambda: 0, folder=None):
-    store = Store(folder or tempfile.mkdtemp())
-    return Client(store, Budget(budget), Stops(ask or answers()), bell, fake, now)
+class Sends:
+    """A Monid whose send is one function."""
+
+    def __init__(self, send):
+        self.send = lambda provider, endpoint, tool_input, on_run=None: send(provider, endpoint, tool_input)
+
+
+def client(fake, budget=100, ask=None, bell=10, now=lambda: 0, folder=None, old=None):
+    store = Store(folder or tempfile.mkdtemp(), old)
+    monid = fake if hasattr(fake, "send") else Sends(fake)
+    return Client(store, Budget(budget), Stops(ask or answers()), bell, monid, now)
 
 
 class SavedReplies(unittest.TestCase):
@@ -42,13 +52,50 @@ class SavedReplies(unittest.TestCase):
         c.call(FREE, {"body": {"q": "a"}})
         self.assertEqual(len(fake.sent), 3)
 
-    def test_a_call_sent_with_no_reply_saved_is_not_sent_again(self):
-        def broken(provider, endpoint, tool_input):
-            raise TimeoutError()
+    def out_with_no_reply(self, folder):
+        """A call that went out, got its run id, and never got its reply."""
+        class Lost:
+            def send(self, provider, endpoint, tool_input, on_run):
+                on_run("run-7")
+                raise TimeoutError()
+        with self.assertRaises(NoCall):
+            client(Lost(), folder=folder).call(PAID, {"body": {}})
+
+    def test_no_saved_reply_and_the_run_was_charged_its_reply_is_used(self):
+        folder = tempfile.mkdtemp()
+        self.out_with_no_reply(folder)
+        fake = FakeMonid(records={"run-7": {"runId": "run-7", "status": "COMPLETED", "output": {"x": 1},
+                                            "cost": {"value": 1.0}}})
+        c = client(fake, folder=folder)
+        reply = c.call(PAID, {"body": {}})
+        self.assertEqual((reply.output, reply.sent), ({"x": 1}, False))
+        self.assertEqual((fake.asked_records, fake.sent, c.budget.spent), (["run-7"], [], 0))
+        self.assertEqual(client(FakeMonid(), folder=folder).call(PAID, {"body": {}}).output, {"x": 1})
+
+    def test_no_saved_reply_and_the_run_was_not_charged_it_is_sent_again(self):
+        folder = tempfile.mkdtemp()
+        self.out_with_no_reply(folder)
+        fake = FakeMonid([("/paid", "", {"x": 2})],
+                         records={"run-7": {"runId": "run-7", "status": "FAILED", "output": None, "cost": {"value": 0}}})
+        reply = client(fake, folder=folder).call(PAID, {"body": {}})
+        self.assertEqual((reply.output, reply.sent, fake.asked_records, len(fake.sent)), ({"x": 2}, True, ["run-7"], 1))
+
+    def test_sent_before_with_no_run_id_is_sent_again_logged_and_counted(self):
         folder = tempfile.mkdtemp()
         with self.assertRaises(NoCall):
-            client(broken, folder=folder).call(PAID, {"body": {}})
-        fake = FakeMonid()
+            client(lambda provider, endpoint, tool_input: 1 / 0, folder=folder).call(PAID, {"body": {}})
+        logged = []
+        fake = FakeMonid([("/paid", "", {"x": 3})])
+        c = client(fake, folder=folder)
+        c.log = lambda event, **facts: logged.append(event)
+        self.assertEqual(c.call(PAID, {"body": {}}).output, {"x": 3})
+        self.assertEqual((c.sent_again_blind, logged, fake.asked_records),
+                         (1, ["sent before, no run id from Monid, sent again"], []))
+
+    def test_when_monid_gives_no_record_the_call_is_not_sent(self):
+        folder = tempfile.mkdtemp()
+        self.out_with_no_reply(folder)
+        fake = FakeMonid()                               # asking for run-7 fails
         with self.assertRaises(NoCall):
             client(fake, folder=folder).call(PAID, {"body": {}})
         self.assertEqual(fake.sent, [])
@@ -59,7 +106,7 @@ class SavedReplies(unittest.TestCase):
         with self.assertRaises(RateLimited):
             c.call(PAID, {"body": {"q": "a"}})
         self.assertEqual((c.budget.spent, c.budget.held), (0, 0))
-        self.assertFalse(c.store.was_sent(c.store.key(PAID, {"body": {"q": "a"}})))
+        self.assertIsNone(c.store.open_run(call_key(PAID, {"body": {"q": "a"}})))
 
 
 class BudgetRule(unittest.TestCase):
@@ -144,12 +191,77 @@ class BudgetRule(unittest.TestCase):
         def slow(provider, endpoint, tool_input):
             held.append(c.budget.held)
             return {"output": None}
-        c.transport = slow
+        c.monid = Sends(slow)
         c.call(PAID, {"body": {}})
         self.assertEqual((held, c.budget.held), ([1.0], 0))
 
 
-class HttpsTransport(unittest.TestCase):
+class OldSavedReplies(unittest.TestCase):
+    """The 8 Dec runs' ledger.jsonl plus replies/, read only."""
+
+    def setUp(self):
+        self.old = tempfile.mkdtemp()
+        os.mkdir(os.path.join(self.old, "replies"))
+        events = [
+            {"ev": "asked", "key": "k1", "tool": "apify:/paid", "input": {"body": {"q": "a"}}},
+            {"ev": "posted", "key": "k1", "run_id": "old-1"},
+            {"ev": "answered", "key": "k1", "run_id": "old-1", "reply": "replies/k1.old-1.json", "status": "COMPLETED"},
+            {"ev": "asked", "key": "k4", "tool": "apify:/paid", "input": {"body": {"q": "d"}}},
+            {"ev": "posted", "key": "k4", "run_id": "old-4"},
+            {"ev": "answered", "key": "k4", "run_id": "old-4", "reply": "replies/k4.old-4.json", "status": "REFUSED"},
+            {"ev": "asked", "key": "k2", "tool": "apify:/paid", "input": {"body": {"q": "b"}}},
+            {"ev": "posted", "key": "k2", "run_id": "old-2"},
+            {"ev": "asked", "key": "k3", "tool": "apify:/paid", "input": {"body": {"q": "c"}}},
+            {"ev": "unmade", "key": "k3"}]
+        with open(os.path.join(self.old, "ledger.jsonl"), "w") as f:
+            f.write("".join(json.dumps(e) + "\n" for e in events) + "not json\n")
+        with open(os.path.join(self.old, "replies", "k1.old-1.json"), "w") as f:
+            json.dump({"runId": "old-1", "status": "COMPLETED", "output": {"old": 1}}, f)
+        self.before = self.snapshot()
+
+    def snapshot(self):
+        with open(os.path.join(self.old, "ledger.jsonl")) as f:
+            return sorted(os.listdir(self.old)), f.read()
+
+    def test_an_8_dec_reply_with_the_same_tool_and_input_is_reused_and_not_paid_again(self):
+        fake = FakeMonid(charges={"/paid": 1.0})
+        c = client(fake, old=OldCalls(self.old))
+        reply = c.call(PAID, {"body": {"q": "a"}})
+        self.assertEqual((reply.output, reply.sent, fake.sent, c.budget.spent), ({"old": 1}, False, [], 0))
+        self.assertEqual(c.store.text(reply.key), '{"old": 1}')
+
+    def test_an_8_dec_call_with_no_saved_reply_is_asked_for_by_its_run(self):
+        fake = FakeMonid(records={"old-2": {"runId": "old-2", "status": "COMPLETED", "output": {"old": 2},
+                                            "cost": {"value": 0.04}}})
+        reply = client(fake, old=OldCalls(self.old)).call(PAID, {"body": {"q": "b"}})
+        self.assertEqual((reply.output, fake.asked_records, fake.sent), ({"old": 2}, ["old-2"], []))
+
+    def test_an_8_dec_reply_that_is_not_completed_is_not_reused_monid_is_asked(self):
+        fake = FakeMonid([("/paid", "d", {"new": 4})],
+                         records={"old-4": {"runId": "old-4", "status": "REFUSED", "output": None, "cost": {"value": 0}}})
+        reply = client(fake, old=OldCalls(self.old)).call(PAID, {"body": {"q": "d"}})
+        self.assertEqual((reply.output, reply.sent, fake.asked_records), ({"new": 4}, True, ["old-4"]))
+
+    def test_a_call_the_8_dec_runs_never_sent_is_sent(self):
+        fake = FakeMonid([("/paid", "c", {"new": 3})])
+        reply = client(fake, old=OldCalls(self.old)).call(PAID, {"body": {"q": "c"}})
+        self.assertEqual((reply.output, reply.sent, fake.asked_records), ({"new": 3}, True, []))
+
+    def test_the_8_dec_folder_is_only_read(self):
+        c = client(FakeMonid(), old=OldCalls(self.old))
+        for q in "abcd":
+            try:
+                c.call(PAID, {"body": {"q": q}})
+            except NoCall:
+                pass
+        self.assertEqual(self.snapshot(), self.before)
+        self.assertEqual(os.listdir(os.path.join(self.old, "replies")), ["k1.old-1.json"])
+
+    def test_no_8_dec_folder_is_no_saved_replies(self):
+        self.assertEqual(OldCalls(os.path.join(self.old, "none")).reply_file, {})
+
+
+class MonidOverHttps(unittest.TestCase):
     def requests(self, *replies):
         sent, left = [], list(replies)
 
@@ -161,19 +273,21 @@ class HttpsTransport(unittest.TestCase):
             return reply
         return request, sent
 
-    def run_call(self, request):
-        return https_transport("apify", "/paid", {"body": {"q": 1}}, request=request, sleep=lambda s: None)
+    def send(self, request, on_run=lambda run_id: None):
+        return Monid(request, sleep=lambda s: None).send("apify", "/paid", {"body": {"q": 1}}, on_run)
 
     def test_one_post_to_v1_run_with_provider_endpoint_and_input(self):
         request, sent = self.requests({"runId": "r1", "status": "COMPLETED", "output": 7})
-        self.assertEqual(self.run_call(request)["output"], 7)
+        runs = []
+        self.assertEqual(self.send(request, runs.append)["output"], 7)
         self.assertEqual(sent, [("POST", "/v1/run", {"provider": "apify", "endpoint": "/paid",
                                                      "input": {"body": {"q": 1}}})])
+        self.assertEqual(runs, ["r1"])
 
     def test_a_run_that_is_not_final_is_polled_until_it_is(self):
         request, sent = self.requests({"runId": "r1", "status": "SOMETHING_NEW"}, {"runId": "r1"},
                                       {"runId": "r1", "status": "FAILED", "output": None})
-        self.assertEqual(self.run_call(request)["status"], "FAILED")
+        self.assertEqual(self.send(request)["status"], "FAILED")
         self.assertEqual([m for m, _, _ in sent], ["POST", "GET", "GET"])
         self.assertEqual(sent[1][1], "/v1/runs/r1")
 
@@ -181,7 +295,7 @@ class HttpsTransport(unittest.TestCase):
         request, sent = self.requests({"runId": "r1", "status": "RUNNING"}, RateLimited("rate limited"),
                                       Refused("refused: HTTP 500"), OSError(),
                                       {"runId": "r1", "status": "COMPLETED", "output": 7})
-        self.assertEqual(self.run_call(request)["output"], 7)
+        self.assertEqual(self.send(request)["output"], 7)
         self.assertEqual(len(sent), 5)
 
     def test_the_wait_monid_names_is_read(self):
@@ -192,18 +306,19 @@ class HttpsTransport(unittest.TestCase):
     def test_a_refused_first_request_is_raised(self):
         request, _ = self.requests(RateLimited("rate limited"))
         with self.assertRaises(RateLimited):
-            self.run_call(request)
+            self.send(request)
 
-    def test_a_run_that_never_finishes_stays_sent_and_is_not_sent_again(self):
-        def request(method, path, payload=None):
-            return {"runId": "r1", "status": "RUNNING"}
-        folder = tempfile.mkdtemp()
-        stuck = lambda provider, endpoint, tool_input: https_transport(
-            provider, endpoint, tool_input, request=request, sleep=lambda s: None)
-        c = client(stuck, folder=folder)
+    def test_a_runs_record_is_asked_for_by_its_id(self):
+        request, sent = self.requests({"status": "COMPLETED", "output": 7, "cost": {"value": 0.04}})
+        record = Monid(request, sleep=lambda s: None).record("r9")
+        self.assertEqual((sent, record["output"]), ([("GET", "/v1/runs/r9", None)], 7))
+
+    def test_a_run_that_never_finishes_keeps_its_run_id_for_the_next_run(self):
+        monid = Monid(lambda method, path, payload=None: {"runId": "r1", "status": "RUNNING"}, sleep=lambda s: None)
+        c = client(monid)
         with self.assertRaises(NoCall):
             c.call(PAID, {"body": {}})
-        self.assertTrue(c.store.was_sent(c.store.key(PAID, {"body": {}})))
+        self.assertEqual(c.store.open_run(call_key(PAID, {"body": {}})), "r1")
 
     def test_the_real_transport_goes_to_api_monid_ai_with_the_key_from_the_environment(self):
         import inspect

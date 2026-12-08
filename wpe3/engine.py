@@ -1,9 +1,10 @@
-"""Steps 2-8 for each investor. All calls go out at once and nothing waits: each investor,
-entry and person moves to its next step as soon as its own input is ready."""
+"""Steps 2-8. Within a step all calls go out at once and nothing waits for another investor.
+The run pauses only where the spec says: for the agents' name review and searches, and for
+the user's approval."""
 import threading
 import time
 
-from . import links, names, people
+from . import agents, links, names, people
 from .monid import NoCall, RateLimited, Tool
 
 PROFILE = Tool("anyapi", "/linkedin.profile", 0.0013)
@@ -14,11 +15,12 @@ AI_MODE = Tool("litescrape", "/google/ai-mode", 0.00015)
 DUCKDUCKGO = Tool("litescrape", "/duckduckgo/search", 0.00015)
 APOLLO = Tool("apollo", "/people/match", 0.026)
 SALES_NAVIGATOR = Tool("anyapi", "/linkedin.search_leads", 0.06)
+PERSON_PROFILE = Tool("everyinfra", "/linkedin/person_profile", 0.000778)
 
 LINKED_STOP = 30         # 30 linked per investor stops link-finding for that investor
 FEW_WARM_PATHS = 9       # investors with 9 or fewer warm paths get the other sources
 ENTRY_WORD = {"paper": "publication", "patent": "patent", "project": "project", "award": "award"}
-AI_MODE_QUESTION = ('Who are the people involved in the {kind} "{title}" with {name}? List '
+AI_MODE_QUESTION = ('Who are the people involved in the {kind} {title} with {name}? List '
                     "co-authors, co-inventors, collaborators, or who gave the award, with full names.")
 SOURCE_TYPE = {"author": "paper", "inventor": "patent", "cofounder": "company", "team": "company"}
 ROLE = {"cofounder": "Co-founder", "team": "Team member"}
@@ -45,39 +47,48 @@ def at_once(jobs):
 
 
 class Engine:
-    def __init__(self, client, store, index, ask, log, other_queries, sleep=time.sleep):
-        self.client, self.store, self.index = client, store, index
+    def __init__(self, client, store, index, tasks, ask, log, sleep=time.sleep,
+                 between_steps=lambda: None):
+        self.client, self.store, self.index, self.tasks = client, store, index, tasks
         self.ask, self.log, self.sleep = ask, log, sleep
-        self.other_queries = other_queries       # the user's step 7 searches
+        self.between_steps = between_steps       # where a mid-run code change may be applied
         self.no_profile = []                     # investors whose own profile was not found
+        self.dropped = []                        # every removed row, with the reason
+        self.approved = 0                        # names the user has approved so far
+        self.indexed = set()
         self.lock = threading.Lock()
 
-    def run(self, investors):
-        """Steps 2-8 for every investor at once; returns all the people found."""
-        found = at_once([lambda inv=inv: self.investor(inv) for inv in investors])
-        return [person for group in found for person in group]
-
-    def investor(self, row):
-        inv = dict(row, seen=set(), linked=0, known_as=[row["name"]])
-        warm = self.approve(inv, self.profile_people(inv))                  # steps 2, 3, 4
-        self.find_links(inv, warm)                                         # steps 5, 6
-        if len(warm) <= FEW_WARM_PATHS:
-            more = self.approve(inv, self.other_sources(inv))              # step 7
-            self.find_links(inv, more)                                     # step 8
-            warm += more
-        return warm
+    def run(self, rows):
+        """Steps 2-8; returns all the approved people."""
+        investors = [dict(row, seen=set(), linked=0, people=[]) for row in rows]
+        found = at_once([lambda inv=inv: self.profile_people(inv) for inv in investors])  # 2, 3
+        self.between_steps()
+        self.review(investors, found, "step4_names")                                      # 4
+        self.between_steps()
+        at_once([lambda inv=inv: self.find_links(inv, inv["people"]) for inv in investors])   # 5, 6
+        self.between_steps()
+        few = [inv for inv in investors if len(inv["people"]) <= FEW_WARM_PATHS]
+        searches = self.searches_for(few)
+        found = at_once([lambda inv=inv: self.other_sources(inv, searches[inv["name"]])
+                         for inv in few])                                                 # 7
+        self.between_steps()
+        new = self.review(few, found, "step8_names")
+        self.between_steps()
+        at_once([lambda inv=inv, more=more: self.find_links(inv, more)
+                 for inv, more in zip(few, new)])                                         # 8
+        return [p for inv in investors for p in inv["people"]]
 
     # ---- calls ---------------------------------------------------------------------------
 
-    def call(self, inv, tool, tool_input, kind="source"):
+    def call(self, inv, tool, tool_input, source=True):
         """One call; None when it was not made (logged with the reason). A rate-limited source
         call (steps 2, 3, 7) waits the seconds Monid names and is sent again, until the bell.
         A rate-limited link call (step 6) is not: the person goes on to the next tool."""
         while True:
             try:
-                return self.client.call(tool, tool_input, kind)
+                reply = self.client.call(tool, tool_input)
             except RateLimited as limit:
-                again = kind == "source" and limit.wait is not None
+                again = source and limit.wait is not None
                 if again and self.client.now() + limit.wait < self.client.bell:
                     self.sleep(limit.wait)
                     continue
@@ -86,11 +97,26 @@ class Engine:
             except NoCall as why:
                 self.log("call not made", investor=inv["name"], tool=tool.endpoint, why=str(why))
                 return None
+            if source:
+                self.raw_file(reply.key)
+            return reply
+
+    def raw_file(self, key):
+        """Step 5 reads links from the source replies only, never from step 6 replies."""
+        with self.lock:
+            new = key not in self.indexed
+            self.indexed.add(key)
+        if new:
+            self.index.add(self.store.text(key))
 
     def counted(self, tool, reply, found, repeats=0):
         """Count a sent call for the call-type stop; a reused saved reply is not a call."""
         if reply.sent:
             self.client.stops.count(tool, found, repeats)
+
+    def drop(self, p, reason):
+        with self.lock:
+            self.dropped.append({"investor": p["investor"], "name": p["name"], "reason": reason})
 
     # ---- steps 2 and 3 -------------------------------------------------------------------
 
@@ -101,15 +127,13 @@ class Engine:
             with self.lock:
                 self.no_profile.append(inv["name"])
             return []
-        text = self.store.text(reply.key)
         found = []
         for rec in people.recommendations(profile):
-            p = self.person(inv, rec["name"], text, reply.key)
-            if p:
-                p.update(type="recommendation", quote=rec["quote"], profile=reply.key)
-                if links.LINK.search(rec["link"]):    # the reply's own link, read straight from it
-                    p.update(link=rec["link"], link_from="recommendation")
-                found.append(p)
+            p = self.person(inv, rec["name"], reply.key, rec["around"])
+            p.update(type="recommendation", quote=rec["quote"], wrote=rec["wrote"])
+            if links.LINK.search(rec["link"]):    # the reply's own link, kept as is
+                p.update(link=rec["link"], link_from="recommendation")
+            found.append(p)
         self.counted(HARVEST, reply, 1 + len(found), self.repeats(inv, found))
         entry_people = at_once([lambda e=e: self.entry_people(inv, e)
                                 for e in people.entries(profile)])
@@ -124,7 +148,6 @@ class Engine:
         if not who:
             return None, None
         first, last, companies = who
-        inv["known_as"].append(first + " " + last)
         body = {"profileScraperMode": "Full", "firstName": first, "lastName": last,
                 "strictSearch": True, "maxItems": 5}
         if companies:
@@ -137,7 +160,7 @@ class Engine:
 
     def entry_people(self, inv, entry):
         """The people behind one paper, patent, project or award: four searches at once."""
-        title, name = entry["title"], inv["name"]
+        title, name = no_quotes(entry["title"]), inv["name"]      # searches are never in quotes
         question = AI_MODE_QUESTION.format(kind=ENTRY_WORD[entry["kind"]], title=title, name=name)
         searches = [(GOOGLE, {"body": {"query": title + " " + name}}),
                     (AI_OVERVIEW, {"body": {"prompt": title + " " + name}}),
@@ -151,76 +174,113 @@ class Engine:
         reply = self.call(inv, tool, tool_input)
         if not reply:
             return []
-        text = self.store.text(reply.key)
         found = []
         for hit in people.listed_names(reply.output, inv["name"]):
-            facts, why_not = self.facts(hit, entry, tool)
-            if not facts:
-                self.log("name dropped", investor=inv["name"], found_as=hit["found"], why=why_not)
-                continue
-            p = self.person(inv, hit["found"], text, reply.key)
-            if p:
+            p = self.person(inv, hit["found"], reply.key, hit["around"])
+            facts, why_not = self.facts(hit, entry)
+            if facts:
                 found.append(dict(p, domain=hit["domain"], **facts))
+            else:
+                self.drop(p, why_not)
         self.counted(tool, reply, len(found), self.repeats(inv, found))
         return found
 
-    def facts(self, hit, entry, tool):
+    def facts(self, hit, entry):
         """(what the outreach template for this source type needs, None), or (None, why) when
         the reply does not give it. Nothing is filled in from elsewhere."""
         kind = SOURCE_TYPE[hit["field"]]
         if kind == "company":
             if not hit["company"]:
-                return None, "the reply gives no company"
+                return None, "the reply gives no company for the outreach template"
             return {"type": "company", "role": ROLE[hit["field"]], "company": hit["company"]}, None
         if not entry or entry["kind"] != kind:
-            return None, "a %s list that is not for a %s entry" % (hit["field"], kind)
-        asked_about_it = tool in (AI_OVERVIEW, AI_MODE)       # the AI answer to this entry's question
-        if not asked_about_it and names.norm(entry["title"]) not in names.norm(hit["around"]):
-            return None, "the list is not with the entry's title"
+            return None, "a %s list that is not for a %s entry: no title for the template" % (
+                hit["field"], kind)
         return {"type": kind, "title": entry["title"], "authors": hit["size"],
                 "journal": entry["journal"], "year": entry["year"], "number": entry["number"]}, None
 
-    def person(self, inv, found_as, reply_text, reply_key):
-        """A person as found, or None when the step 4 rules drop the name."""
-        name = names.clean(found_as, inv["name"], reply_text)
-        if not name:
-            self.log("name dropped", investor=inv["name"], found_as=found_as, why="step 4 rules")
-            return None
-        return {"investor": inv["name"], "investor_linkedin": inv["linkedin"],
-                "investor_known_as": inv["known_as"], "name": name, "found_as": found_as,
-                "sources": [reply_key], "link": "", "link_from": ""}
+    def person(self, inv, found_as, reply_key, around):
+        return {"investor": inv["name"], "investor_linkedin": inv["linkedin"], "name": found_as,
+                "found_as": found_as, "sources": [reply_key], "around": around,
+                "link": "", "link_from": ""}
 
     def repeats(self, inv, found):
         """How many of these names were already found for this investor in this run."""
         with self.lock:
-            keys = [names.norm(p["name"]) for p in found]
+            keys = [names.norm(p["found_as"]) for p in found]
             again = sum(1 for k in keys if k in inv["seen"])
             inv["seen"].update(keys)
         return again
 
-    # ---- step 4: the approval gate -------------------------------------------------------
+    # ---- steps 4 and 8: the agents' name review, then the user's approval ----------------
 
-    def approve(self, inv, found):
-        """Code lists the names that passed the rules; the user approves or deletes."""
-        listed = merge(found, inv.setdefault("approved", {}))
+    def review(self, investors, found, step):
+        """Agents review the names; the user approves; the approved people join their
+        investor. Returns the newly approved people, per investor."""
+        groups = [merge(group, inv["people"]) for inv, group in zip(investors, found)]
+        self.agent_review([p for group in groups for p in group], step)
+        groups = [merge([p for p in group if not p.get("deleted")], inv["people"])
+                  for inv, group in zip(investors, groups)]
+        approved = self.user_approval([p for group in groups for p in group])
+        new = [[p for p in group if id(p) in approved] for group in groups]
+        for inv, group in zip(investors, new):
+            inv["people"] += group
+            self.approved += len(group)
+        return new
+
+    def agent_review(self, found, step):
+        """A recommendation with its own link is kept as is; every other name goes to agents."""
+        to_review = [p for p in found if p["link_from"] != "recommendation"]
+        items = [{"id": "n%d" % i, "investor": p["investor"], "investor_linkedin": p["investor_linkedin"],
+                  "name_as_found": p["found_as"], "source_type": p["type"], "reply_text": p["around"],
+                  "reply_file": self.store.path(p["sources"][0])} for i, p in enumerate(to_review, 1)]
+        verdicts = self.tasks.ask(step, agents.NAME_REVIEW, items, agents.name_verdict)
+        for item, p in zip(items, to_review):
+            verdict = verdicts[item["id"]]
+            if verdict["verdict"] == "delete":
+                p["deleted"] = True
+                self.drop(p, "name review (agent): " + verdict["reason"])
+            else:
+                p.update(name=" ".join(verdict["name"].split()), tie_quote=verdict["quote"])
+
+    def user_approval(self, listed):
+        """The user approves or deletes, and names the wealth and fame exclusions. Returns the
+        ids of the approved people."""
         if not listed:
-            return []
-        lines = ["Names for %s:" % inv["name"]]
-        lines += ["%3d. %s (%s)%s" % (i, p["name"], p["type"],
-                                     " FLAGGED: half a name" if names.half_name(p["name"]) else "")
+            return set()
+        lines = ["Names to approve:"]
+        lines += ["%3d. %s, for %s (%s)" % (i, p["name"], p["investor"], p["type"])
                   for i, p in enumerate(listed, 1)]
-        lines.append('Answer "approve", or "delete" and the numbers to delete (delete 2,5):')
-        deleted = None
-        while deleted is None:
-            answer = self.ask("\n".join(lines))
-            if not answer.strip():
-                self.log("names not approved: no answer", investor=inv["name"])
-                return []                    # only approved names go on
-            deleted = deleted_numbers(answer, len(listed))
-        kept = [p for i, p in enumerate(listed, 1) if i not in deleted]
-        for p in kept:
-            inv["approved"][names.norm(p["name"])] = p
-        return kept
+        deleted = self.numbers("\n".join(
+            lines + ['Answer "approve", or "delete" and the numbers to delete (delete 2,5):']),
+            "approve", "delete", len(listed))
+        excluded = None if deleted is None else self.numbers(
+            "Wealth and fame exclusions (e.g. Sergey Brin, Paul Allen): which of these names do "
+            'you exclude? Answer "none", or "exclude" and the numbers (exclude 3,8):',
+            "none", "exclude", len(listed))
+        approved = set()
+        for i, p in enumerate(listed, 1):
+            if deleted is None or excluded is None:
+                self.drop(p, "not approved: no answer from the user")
+            elif i in deleted:
+                self.drop(p, "deleted by the user at the name approval")
+            elif i in excluded:
+                self.drop(p, "excluded by the user for wealth or fame")
+            else:
+                approved.add(id(p))
+        return approved
+
+    def numbers(self, question, nothing, word, count):
+        """Ask until the answer is clear: a set of numbers, or None when there is no answer."""
+        while True:
+            answer = self.ask(question).strip().lower()
+            if not answer:
+                return None
+            if answer == nothing:
+                return set()
+            given = answer[len(word):].replace(",", " ").split() if answer.startswith(word) else []
+            if given and all(n.isdigit() and 1 <= int(n) <= count for n in given):
+                return {int(n) for n in given}
 
     # ---- steps 5, 6 and 8: links ---------------------------------------------------------
 
@@ -236,7 +296,8 @@ class Engine:
         at_once([lambda p=p: self.paid_link(inv, p) for p in found if not p["link"]])
 
     def paid_link(self, inv, p):
-        """Step 6: harvestapi by name -> Apollo (domain known) -> Sales Navigator last."""
+        """Step 6: harvestapi by name -> Apollo (domain known) -> Sales Navigator last.
+        This order is fixed; price never decides it."""
         evidence = " ".join(self.store.text(key) for key in p["sources"])
         first, last = p["name"].split()[0], p["name"].split()[-1]
         lookups = [(HARVEST, {"body": {"profileScraperMode": "Full", "firstName": first,
@@ -248,14 +309,32 @@ class Engine:
             if inv["linked"] >= LINKED_STOP:
                 self.log("link-finding stopped at 30 linked", investor=inv["name"], name=p["name"])
                 return
-            reply = self.call(inv, tool, tool_input, "link")   # rate limit: on to the next tool
+            reply = self.call(inv, tool, tool_input, source=False)   # rate limit: the next tool
             if not reply:
                 continue
             link = links.counted_link(p["name"], evidence, reply.output)
             self.counted(tool, reply, 1 if link else 0)
-            if link:
+            same = self.right_person(inv, p, link, evidence) if link else False
+            if same is None:                  # not checked: the link does not count
+                p["link_note"] = "step 6 found a link but it could not be checked, so it does not count"
+                return
+            if same:
                 self.linked(inv, p, link, "step 6")
                 return
+
+    def right_person(self, inv, p, link, evidence):
+        """After step 6 finds a link: everyinfra gets the profile, and code compares its
+        employer, school and field with the person's source evidence. A mismatch is a
+        namesake: the link is removed. None when the profile could not be fetched."""
+        reply = self.call(inv, PERSON_PROFILE, {"body": {"username": link}}, source=False)
+        if not reply:
+            self.log("link not checked", investor=inv["name"], name=p["name"], link=link)
+            return None
+        same = links.same_person(evidence, reply.output)
+        self.counted(PERSON_PROFILE, reply, 1 if same else 0)
+        if not same:
+            self.log("link removed: a namesake", investor=inv["name"], name=p["name"], link=link)
+        return same
 
     def linked(self, inv, p, link, step):
         with self.lock:
@@ -264,38 +343,45 @@ class Engine:
 
     # ---- step 7: other sources -----------------------------------------------------------
 
-    def other_sources(self, inv):
-        """The same four search tools, with the user's searches, for 9 or fewer warm paths."""
-        searches = []
-        for query in self.other_queries:
-            q = query.format(name=inv["name"], firm=inv["firm"])
-            searches += [(GOOGLE, {"body": {"query": q}}), (AI_OVERVIEW, {"body": {"prompt": q}}),
-                         (AI_MODE, {"queryParams": {"q": q}}),
-                         (DUCKDUCKGO, {"queryParams": {"q": q, "m": 20}})]
-        groups = at_once([lambda s=s: self.listed_people(inv, s[0], s[1]) for s in searches])
+    def searches_for(self, investors):
+        """An agent writes what to search for each investor. Searches are never in quotes."""
+        items = [{"id": "i%d" % i, "investor": inv["name"], "firm": inv["firm"],
+                  "linkedin": inv["linkedin"]} for i, inv in enumerate(investors, 1)]
+        verdicts = self.tasks.ask("step7_searches", agents.SEARCHES, items, agents.searches_verdict)
+        searches = {}
+        for item in items:
+            bare = [no_quotes(q) for q in verdicts[item["id"]]["searches"]]
+            searches[item["investor"]] = [q for q in bare if q]
+        return searches
+
+    def other_sources(self, inv, searches):
+        """The agent's searches on the same four search tools."""
+        calls = []
+        for q in searches:
+            calls += [(GOOGLE, {"body": {"query": q}}), (AI_OVERVIEW, {"body": {"prompt": q}}),
+                      (AI_MODE, {"queryParams": {"q": q}}),
+                      (DUCKDUCKGO, {"queryParams": {"q": q, "m": 20}})]
+        groups = at_once([lambda c=c: self.listed_people(inv, c[0], c[1]) for c in calls])
         return [p for group in groups for p in group]
 
 
-def merge(found, already):
-    """One row per person: the first find wins, later finds add their source replies."""
-    by_name = {}
+NO_QUOTES = {ord(c): None for c in "\"“”„«»"}
+
+
+def no_quotes(search):
+    return " ".join(search.translate(NO_QUOTES).split())
+
+
+def merge(found, already=()):
+    """One row per person and investor: the first find wins, later finds add their source
+    replies. A name the investor already has is not listed again."""
+    by_name = {names.norm(p["name"]): p for p in already}
+    new = []
     for p in found:
-        key = names.norm(p["name"])
-        first = already.get(key) or by_name.get(key)
+        first = by_name.get(names.norm(p["name"]))
         if first:
             first["sources"] += [s for s in p["sources"] if s not in first["sources"]]
         else:
-            by_name[key] = p
-    return list(by_name.values())
-
-
-def deleted_numbers(answer, count):
-    """The numbers the user deletes: an empty set for "approve", None when the answer is unclear."""
-    text = answer.strip().lower()
-    if text == "approve":
-        return set()
-    if text.startswith("delete"):
-        numbers = text[len("delete"):].replace(",", " ").split()
-        if numbers and all(n.isdigit() and 1 <= int(n) <= count for n in numbers):
-            return {int(n) for n in numbers}
-    return None
+            by_name[names.norm(p["name"])] = p
+            new.append(p)
+    return new

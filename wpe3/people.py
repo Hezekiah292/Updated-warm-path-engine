@@ -95,8 +95,11 @@ def recommendations(profile):
         for rec in profile.get(key) or []:
             if isinstance(rec, dict) and isinstance(rec.get(who), str):
                 quote = rec.get("description") or rec.get("text") or ""
-                found.append({"name": rec[who], "link": rec.get(who + "Link") or "",
-                              "quote": quote if isinstance(quote, str) else ""})
+                link = rec.get(who + "Link")
+                found.append({"name": rec[who].strip(), "link": link if isinstance(link, str) else "",
+                              "quote": quote if isinstance(quote, str) else "",
+                              "wrote": "person" if who == "givenBy" else "investor",
+                              "around": json.dumps(rec, ensure_ascii=False)})
     return found
 
 
