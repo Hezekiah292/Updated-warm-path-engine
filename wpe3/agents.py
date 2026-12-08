@@ -22,7 +22,13 @@ NAME_REVIEW = (
     "is written in the reply and each with an exact quote copied from one field of the reply. "
     'Never the investor, never a guess. Verdict: {"id", "names": [{"name", "quote", "tie": '
     '"author", "inventor", "cofounder" or "team", "company": the company as the reply writes '
-    "it (cofounder or team)}]}; an empty list when the reply names nobody.")
+    "it (cofounder or team)}]}; an empty list when the reply names nobody. For a co-author or "
+    "co-inventor, in both kinds of item, go deep on the actual authoring and add to the verdict, "
+    'each copied from the reply text: "title" (the paper or patent title), "journal" and "year" '
+    '(paper) or "number" (patent), and "part" (the person\'s part in it, e.g. co-first author, '
+    "corresponding author). Leave out what the reply does not say; never guess. A co-author or "
+    "co-inventor from a reply with no entry needs the title, or the row is dropped.")
+AUTHORING = ("title", "journal", "year", "number", "part")
 SEARCHES = (
     "For each investor, write what to search to find people tied to them (co-founders, team, "
     "co-authors, co-inventors). The engine runs each search on Google, AI Overview, AI Mode and "
@@ -60,9 +66,15 @@ def pulled_verdict(v, item):
         if not all(isinstance(n.get(k), str) and n[k].strip() and flat(n[k]) in reply
                    for k in ("name", "quote")):
             return False
-        if flat(n.get("company", "")) not in reply:
+        if flat(n.get("company", "")) not in reply or not authoring_in(n, reply):
             return False
     return True
+
+
+def authoring_in(v, reply):
+    """Every authoring fact the agent gives (title, journal, year, number, part) is text that
+    is really in the reply."""
+    return all(isinstance(v[k], str) and flat(v[k]) in reply for k in AUTHORING if k in v)
 
 
 def name_verdict(v, item):
@@ -75,7 +87,8 @@ def name_verdict(v, item):
         return False
     reply = reply_words(item)
     changed = flat(v["name"]) != flat(item["name_as_found"])
-    return flat(v["quote"]) in reply and (not changed or flat(v["name"]) in reply)
+    return (flat(v["quote"]) in reply and (not changed or flat(v["name"]) in reply)
+            and authoring_in(v, reply))
 
 
 def flat(text):

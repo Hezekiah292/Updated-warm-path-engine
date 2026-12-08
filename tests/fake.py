@@ -56,12 +56,13 @@ def answers(**by_word):
 class FakeAgents:
     """Writes a verdict file for every batch file, as the agents would."""
 
-    def __init__(self, names=None, searches=None, check1=None, check2=None, pulled=None, deep=None):
+    def __init__(self, names=None, searches=None, check1=None, check2=None, pulled=None, deep=None, authoring=None):
         self.names = names or {}                 # name as found -> full name, or ("delete", why)
         self.searches = searches or {}           # investor -> [search, ...]
         self.removes = {"step9_check1": check1 or {}, "step9_check2": check2 or {}}   # name -> why
         self.pulled = pulled or {}               # text in a reply -> the names an agent pulls from it
         self.deep = deep or {}                   # name -> (deep-check verdict, quote)
+        self.authoring = authoring or {}         # name as found -> the authoring facts an agent adds
         self.items = {}                          # step -> every item written for it
 
     def __call__(self, step, folder):
@@ -89,4 +90,5 @@ class FakeAgents:
         said = self.names.get(item["name_as_found"], item["name_as_found"])
         if isinstance(said, tuple):
             return {"verdict": "delete", "reason": said[1]}
-        return {"verdict": "keep", "name": said, "quote": item["name_as_found"]}
+        return dict(self.authoring.get(item["name_as_found"], {}),
+                    verdict="keep", name=said, quote=item["name_as_found"])

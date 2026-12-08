@@ -114,13 +114,23 @@ class Step10Templates(unittest.TestCase):
         for p in (rec, person()):
             self.assertNotIn("I saw that you", output.opener(p))
 
+    def test_the_persons_part_is_in_the_hook_only_when_the_reply_gave_one(self):
+        self.assertEqual(output.hook(person(part="co-first author")), "Co-authored 'Paper X' (Journal Y, 2019), co-first author")
+        self.assertEqual(output.hook(person()), "Co-authored 'Paper X' (Journal Y, 2019)")
+        self.assertEqual(output.hook(person(part="")), "Co-authored 'Paper X' (Journal Y, 2019)")
+        self.assertEqual(output.hook(person(type="patent", number="US1", part="lead inventor")),
+                         "Co-inventor on 'Paper X' (US1), lead inventor")
+        self.assertEqual(output.opener(person(part="co-first author")),
+                         "I saw you co-authored 'Paper X' (Journal Y, 2019) with Paul Kudlow")
+
     def test_strength(self):
         self.assertEqual(output.strength(person(type="recommendation", quote="x")), "strong")
         self.assertEqual(output.strength(person(type="company", role="Co-founder", company="X")), "strong")
-        self.assertEqual(output.strength(person(authors=6)), "medium")
-        self.assertEqual(output.strength(person(type="patent", authors=2)), "medium")
-        self.assertEqual(output.strength(person(authors=7)), "weak")
-        self.assertEqual(output.strength(person(authors=0)), "weak")          # list size unknown
+        for authors in (0, 6, 7, 300):                                        # co-authors are always strong
+            self.assertEqual(output.strength(person(authors=authors)), "strong")
+        self.assertEqual(output.strength(person(type="patent", authors=6)), "medium")
+        self.assertEqual(output.strength(person(type="patent", authors=7)), "weak")
+        self.assertEqual(output.strength(person(type="patent", authors=0)), "weak")   # list size unknown
         self.assertEqual(output.strength(person(type="company", role="Team member", company="X")), "weak")
 
     def test_a_template_with_a_missing_part(self):
@@ -141,7 +151,7 @@ class Step11FinalFile(unittest.TestCase):
         self.assertEqual(list(rows[1]), ["Paul Kudlow", "https://www.linkedin.com/in/paulkudlow", "Jane Doe",
                                          "https://www.linkedin.com/in/jane-doe-1", "paper",
                                          "Co-authored 'Paper X' (Journal Y, 2019)",
-                                         "I saw you co-authored 'Paper X' (Journal Y, 2019) with Paul Kudlow", "medium"])
+                                         "I saw you co-authored 'Paper X' (Journal Y, 2019) with Paul Kudlow", "strong"])
         self.assertEqual([list(r) for r in book["Dropped"].iter_rows(values_only=True)],
                          [["Investor", "Name", "Reason"], ["Paul Kudlow", "Omega Funds", "a firm"]])
 

@@ -108,7 +108,7 @@ class Run(unittest.TestCase):
             "I saw you wrote on Paul Kudlow's LinkedIn that Paul is a great builder.", "strong"])
         self.assertEqual(rows["Jane Doe"][3:], [
             "https://www.linkedin.com/in/jane-doe-7", "paper", "Co-authored 'Paper X' (Journal Y, 2019)",
-            "I saw you co-authored 'Paper X' (Journal Y, 2019) with Paul Kudlow", "medium"])
+            "I saw you co-authored 'Paper X' (Journal Y, 2019) with Paul Kudlow", "strong"])
         self.assertEqual(rows["Alan Turing"][3:], [
             "https://www.linkedin.com/in/alan-turing-99", "company", "Co-founder at TrendMD with Paul Kudlow",
             "I saw you co-founded TrendMD with Paul Kudlow", "strong"])
@@ -436,9 +436,64 @@ class Run(unittest.TestCase):
         rows = {r[2]: r for r in self.sheet(path)}
         self.assertEqual(rows["Jane Doe"][3:], ["https://www.linkedin.com/in/jane-doe-7", "paper",
                                                 "Co-authored 'Paper X' (Journal Y, 2019)",
-                                                "I saw you co-authored 'Paper X' (Journal Y, 2019) with Paul Kudlow", "weak"])
+                                                "I saw you co-authored 'Paper X' (Journal Y, 2019) with Paul Kudlow", "strong"])
         self.assertEqual(len([r for r in self.sheet(path) if r[2] == "Alan Turing"]), 1)   # code read him too: one row
         self.assertEqual(self.dropped(path)["Omega Funds"], "the reply gives no company for the outreach template")
+
+    # ---- S and T: the agents go deep on the authoring ------------------------------------
+
+    def test_the_agents_authoring_facts_go_to_the_row_and_a_co_author_is_always_strong(self):
+        deep = routes()
+        deep[2] = (GOOGLE, "Paper X Paul Kudlow", {"results": [{
+            "title": "Paper X: the full title", "authors": ["Paul Kudlow", "Jane Doe"] + ["Author %d" % n for n in range(9)],
+            "snippet": "The Lancet, 2020. Jane Doe, University of Toronto, corresponding author"}]})
+        facts = {"title": "Paper X: the full title", "journal": "The Lancet", "year": "2020", "part": "corresponding author"}
+        self.run_engine(FakeMonid(deep), agents=FakeAgents(REVIEW, SEARCHES, authoring={"Jane Doe": facts}))
+        item = next(i for i in self.agents.items["step4_names"] if i.get("name_as_found") == "Jane Doe")
+        self.assertEqual((item["source_type"], item["title"]), ("paper", "Paper X"))
+        path = os.path.join(self.out, "warm_paths.xlsx")
+        self.assertEqual({r[2]: r for r in self.sheet(path)}["Jane Doe"][5:], [
+            "Co-authored 'Paper X: the full title' (The Lancet, 2020), corresponding author",
+            "I saw you co-authored 'Paper X: the full title' (The Lancet, 2020) with Paul Kudlow", "strong"])
+
+    def step_7_lists(self):
+        return routes() + [(GOOGLE, "site:pubmed.ncbi.nlm.nih.gov Paul Kudlow", {"results": [{
+            "title": "Paper Z", "authors": ["Ada Byron", "Max Born"], "inventors": ["Bo Chen"],
+            "snippet": "Paper Z. Nature, 2021. Patent US123 for the method. Lise Meitner was co-first author."}]})]
+
+    def test_step_7_co_authors_and_co_inventors_are_kept_when_the_agents_give_the_title(self):
+        authoring = {"Ada Byron": {"title": "Paper Z", "journal": "Nature", "year": "2021"},
+                     "Bo Chen": {"title": "the method", "number": "US123"}}
+        pulled = {"Lise Meitner": [{"name": "Lise Meitner", "quote": "Lise Meitner was co-first author", "tie": "author",
+                                    "title": "Paper Z", "journal": "Nature", "year": "2021", "part": "co-first author"},
+                                   {"name": "Patent US", "quote": "Patent US123", "tie": "inventor"}]}
+        path = self.run_engine(FakeMonid(self.step_7_lists()),
+                               agents=FakeAgents(REVIEW, SEARCHES, authoring=authoring, pulled=pulled))
+        rows = {r[2]: r[4:] for r in self.sheet(path)}
+        opener = "I saw you co-authored 'Paper Z' (Nature, 2021) with Paul Kudlow"
+        self.assertEqual(rows["Ada Byron"], ["paper", "Co-authored 'Paper Z' (Nature, 2021)", opener, "strong"])
+        self.assertEqual(rows["Lise Meitner"], ["paper", "Co-authored 'Paper Z' (Nature, 2021), co-first author",
+                                                opener, "strong"])       # her part, as the reply says it
+        self.assertEqual(rows["Bo Chen"], ["patent", "Co-inventor on 'the method' (US123)",
+                                           "I saw you are a co-inventor on 'the method' (US123) with Paul Kudlow", "medium"])
+        dropped = self.dropped(path)                         # no title from the agents: dropped, as before
+        self.assertEqual(dropped["Max Born"], "a co-author with no title in the reply for the outreach template")
+        self.assertEqual(dropped["Patent US"], "a co-inventor with no title in the reply for the outreach template")
+
+    def test_an_authoring_fact_that_is_not_in_the_reply_makes_the_verdict_incomplete(self):
+        from wpe3 import agents
+        item = {"id": "n1", "kind": "name", "name_as_found": "Jane Doe", "reply_file": "none",
+                "reply_text": "Paper Z. Nature, 2021. Jane Doe, corresponding author"}
+        keep = {"verdict": "keep", "name": "Jane Doe", "quote": "Jane Doe, corresponding author", "title": "Paper Z",
+                "journal": "Nature", "year": "2021", "part": "corresponding author"}
+        self.assertTrue(agents.review_verdict(keep, item))
+        for fact, guess in (("title", "Paper Q"), ("journal", "Science"), ("year", "2019"), ("part", "co-first author"),
+                            ("number", "US9"), ("year", 2021)):
+            self.assertFalse(agents.review_verdict(dict(keep, **{fact: guess}), item), fact)
+        full = dict(item, kind="reply")
+        name = {"name": "Jane Doe", "quote": "Jane Doe, corresponding author", "tie": "author", "title": "Paper Z"}
+        self.assertTrue(agents.review_verdict({"names": [name]}, full))
+        self.assertFalse(agents.review_verdict({"names": [dict(name, title="Paper Q")]}, full))
 
     def test_step_7_runs_at_exactly_9_and_is_skipped_at_10(self):
         for count, expected in ((9, 9), (10, 0)):

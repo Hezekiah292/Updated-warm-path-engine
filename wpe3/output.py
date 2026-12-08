@@ -67,13 +67,18 @@ def _brackets(*parts):
     return " (%s)" % ", ".join(known) if known else ""
 
 
+def _part(p):
+    """", <the person's part>" in the reply's own words, when the agents read one there."""
+    return ", " + p["part"] if p.get("part") else ""
+
+
 def hook(p):
     if p["type"] == "recommendation":
         return first_sentence(p["quote"])
     if p["type"] == "paper":
-        return "Co-authored '%s'%s" % (p["title"], _brackets(p["journal"], p["year"]))
+        return "Co-authored '%s'%s%s" % (p["title"], _brackets(p["journal"], p["year"]), _part(p))
     if p["type"] == "patent":
-        return "Co-inventor on '%s'%s" % (p["title"], _brackets(p["number"]))
+        return "Co-inventor on '%s'%s%s" % (p["title"], _brackets(p["number"]), _part(p))
     return "%s at %s with %s" % (p["role"], p["company"], p["investor"])
 
 
@@ -96,9 +101,9 @@ def opener(p):
 
 
 def strength(p):
-    if p["type"] == "recommendation" or p.get("role") == "Co-founder":
-        return "strong"
-    if p["type"] in ("paper", "patent") and 0 < p.get("authors", 0) <= 6:
+    if p["type"] in ("recommendation", "paper") or p.get("role") == "Co-founder":
+        return "strong"                       # co-authors are always strong
+    if p["type"] == "patent" and 0 < p.get("authors", 0) <= 6:
         return "medium"
     return "weak"
 

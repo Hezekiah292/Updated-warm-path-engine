@@ -204,11 +204,12 @@ class Engine:
             if not hit["company"]:
                 return None, "the reply gives no company for the outreach template"
             return {"type": "company", "role": ROLE[hit["field"]], "company": hit["company"]}, None
-        if not entry or entry["kind"] != kind:
+        if entry and entry["kind"] != kind:
             return None, "a %s list that is not for a %s entry: no title for the template" % (
                 hit["field"], kind)
-        return {"type": kind, "title": entry["title"], "authors": hit["size"],
-                "journal": entry["journal"], "year": entry["year"], "number": entry["number"]}, None
+        known = entry or {"title": "", "journal": "", "year": "", "number": ""}   # step 7: the agents give it
+        return {"type": kind, "title": known["title"], "authors": hit["size"],
+                "journal": known["journal"], "year": known["year"], "number": known["number"]}, None
 
     def person(self, inv, found_as, reply_key, around):
         return {"investor": inv["name"], "investor_linkedin": inv["linkedin"], "name": found_as,
@@ -247,7 +248,7 @@ class Engine:
         to_review = [p for group in groups for p in group if p["link_from"] != "recommendation"]
         items = [{"id": "n%d" % i, "kind": "name", "investor": p["investor"],
                   "investor_linkedin": p["investor_linkedin"], "name_as_found": p["found_as"],
-                  "source_type": p["type"], "reply_text": p["around"],
+                  "source_type": p["type"], "title": p.get("title", ""), "reply_text": p["around"],
                   "reply_file": self.store.path(p["sources"][0])} for i, p in enumerate(to_review, 1)]
         texts = [(n, key, entry) for n, listed in enumerate(replies)
                  for key, entry in dict(reversed(listed)).items()]
@@ -263,17 +264,35 @@ class Engine:
                 self.drop(p, "name review (agent): " + verdict["reason"])
             else:
                 p.update(name=" ".join(verdict["name"].split()), tie_quote=verdict["quote"])
+                if not self.authoring(p, verdict):
+                    p["deleted"] = True
         pulled = [[] for _ in investors]
         for item, (n, key, entry) in zip(full, texts):
             for said in verdicts[item["id"]]["names"]:
                 p = self.person(investors[n], " ".join(said["name"].split()), key, said["quote"])
                 hit = {"field": said["tie"], "company": said.get("company", "").strip(), "size": 0}
                 facts, why_not = self.facts(hit, entry)
-                if facts:
-                    pulled[n].append(dict(p, domain="", tie_quote=said["quote"], **facts))
-                else:
+                if not facts:
                     self.drop(p, why_not)
+                    continue
+                p.update(facts, domain="", tie_quote=said["quote"])
+                if self.authoring(p, said):
+                    pulled[n].append(p)
         return pulled
+
+    def authoring(self, p, verdict):
+        """A co-author or co-inventor takes the authoring the agent read in the reply: title,
+        journal, year or number, and the person's part. With no title at all (step 7, and the
+        agent gave none) the row is dropped: False."""
+        if p["type"] not in ("paper", "patent"):
+            return True
+        for fact in agents.AUTHORING:
+            if verdict.get(fact, "").strip():
+                p[fact] = " ".join(verdict[fact].split())
+        if not p["title"]:
+            self.drop(p, "a co-%s with no title in the reply for the outreach template"
+                      % ("author" if p["type"] == "paper" else "inventor"))
+        return bool(p["title"])
 
     def user_approval(self, listed):
         """The user approves or deletes, and names the wealth and fame exclusions. Returns the
