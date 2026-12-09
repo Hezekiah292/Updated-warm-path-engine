@@ -4,19 +4,24 @@ import json
 import os
 
 from wpe3 import agents
-from wpe3.monid import RateLimited, Refused
+from wpe3.monid import RateLimited, Refused, Unanswered
 
 
 class FakeMonid:
     """Each route is (endpoint, text in the input) -> output."""
 
-    def __init__(self, routes=(), charges=None, rate_limited=(), limited_once=(), records=None, refused=None):
+    def __init__(self, routes=(), charges=None, rate_limited=(), limited_once=(), records=None, refused=None,
+                 unanswered=(), runs=(), list_fails=False):
         self.routes = list(routes)
         self.charges = charges or {}             # endpoint -> real charge in dollars
         self.rate_limited = set(rate_limited)    # (endpoint, text in the input)
         self.limited_once = list(limited_once)   # (endpoint, text in the input, seconds to wait)
         self.records = records or {}             # run id -> the run's record
-        self.refused = dict(refused or {})       # endpoint -> the HTTP status it is refused with
+        self.refused = dict(refused or {})       # endpoint -> the HTTP status it is refused with, or (status, code)
+        self.unanswered = set(unanswered)        # endpoints whose request gets a 502/504: sent, no run id
+        self.runs = list(runs)                   # Monid's run list: (endpoint, text in the input, run id)
+        self.list_fails = list_fails             # the run list cannot be asked
+        self.looked_up = []                      # (endpoint, input) for every run-list lookup
         self.sent = []                           # (endpoint, input) for every call sent
         self.asked_records = []
 
@@ -24,7 +29,11 @@ class FakeMonid:
         text = json.dumps(tool_input)
         self.sent.append((endpoint, tool_input))
         if endpoint in self.refused:
-            raise Refused("refused: HTTP %d" % self.refused[endpoint], self.refused[endpoint])
+            status, code = (tuple(self.refused[endpoint]) + (None,))[:2] if isinstance(
+                self.refused[endpoint], tuple) else (self.refused[endpoint], None)
+            raise Refused(("refused: HTTP %d %s" % (status, code or "")).strip(), status, code)
+        if endpoint in self.unanswered:
+            raise Unanswered("HTTP 504 with no Monid error code")
         if any(e == endpoint and t in text for e, t in self.rate_limited):
             raise RateLimited("rate limited")
         for once in self.limited_once:
@@ -37,6 +46,13 @@ class FakeMonid:
         micro = round(self.charges.get(endpoint, 0) * 1_000_000)
         return {"runId": run_id, "status": "COMPLETED", "output": output,
                 "billing": {"reportedCost": {"value": micro, "unit": "MICRO_DOLLAR"}}}
+
+    def find_run(self, provider, endpoint, tool_input):
+        self.looked_up.append((endpoint, tool_input))
+        if self.list_fails:
+            raise OSError("the run list did not answer")
+        text = json.dumps(tool_input)
+        return next((run for e, t, run in self.runs if e == endpoint and t in text), None)
 
     def record(self, run_id):
         self.asked_records.append(run_id)
@@ -73,11 +89,14 @@ class FakeAgents:
         self.az = az or {}                       # name -> what the A-Z agent says differently
         self.agent_ids = agent_ids or {}         # step -> the agent_id in its verdict files
         self.items = {}                          # step -> every item written for it
+        self.redo = False                        # also answer the batches that have a verdict file
 
     def __call__(self, step, folder):
         for path in sorted(glob.glob(os.path.join(folder, "batch_*.json"))):
             if path.endswith(".verdict.json"):
                 continue
+            if os.path.exists(path[:-len(".json")] + ".verdict.json") and not self.redo:
+                continue                         # answered before: an agent does not do it twice
             with open(path, encoding="utf-8") as f:
                 batch = json.load(f)
             self.items.setdefault(step, []).extend(batch["items"])
@@ -90,7 +109,8 @@ class FakeAgents:
             return {"searches": self.searches.get(item["investor"], [])}
         if step == agents.DEEP_STEP:
             return {key: [dict({"file": item["file"], "investor": item["investors"][0]["investor"]}, **said)
-                          for text, listed in told.items() if text in item["reply_text"] for said in listed]
+                          for text, listed in told.items() if text in agents.file_words(item["file"])
+                          for said in listed]
                     for key, told in (("missed", self.missed), ("links", self.found_links))}
         if step == agents.AZ_STEP:
             return self.az_verdict(item)

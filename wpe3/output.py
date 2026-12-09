@@ -34,14 +34,16 @@ def final_check(people, tasks, store):
               "tie": p.get("tie", ""), "entry_title": p.get("title", "") if p["type"] == "entry" else "",
               "reply_files": [store.path(key) for key in p["sources"]]}
              for i, p in enumerate(people, 1)]
-    waiting = [tasks.write("step9_check%d" % n, agents.FINAL_CHECK % n, items) for n in (1, 2)]
-    checks = [tasks.verdicts(w, agents.check_verdict) for w in waiting]
+    begun = [tasks.begin("step9_check%d" % n, agents.FINAL_CHECK % n, items, valid=agents.check_verdict)
+             for n in (1, 2)]                    # both checks are out at once
+    checks = [tasks.end(b, agents.check_verdict, missing=agents.no_check) for b in begun]
     failed = {item["id"]: ["check %d: %s" % (n, check[item["id"]]["reason"])
                            for n, check in enumerate(checks, 1)
                            if check[item["id"]]["verdict"] == "remove"] for item in items}
     deep = tasks.ask("step9_deep_check", agents.DEEP_CHECK,
                      [dict(item, failed_check=failed[item["id"]][0]) for item in items
-                      if len(failed[item["id"]]) == 1], agents.deep_verdict, agents=1)
+                      if len(failed[item["id"]]) == 1], agents.deep_verdict, agents=1,
+                     missing=agents.no_deep_check)
     kept, removed = [], []
     for item, p in zip(items, people):
         why, verdict = "; ".join(failed[item["id"]]), deep.get(item["id"])
@@ -74,12 +76,13 @@ def az_check(people, tasks, store):
                   list(p["sources"]) + list(p.get("link_sources", [])))],
               "raw_folder": store.folder} for i, p in enumerate(people, 1)]
     verdicts = tasks.ask(agents.AZ_STEP, agents.AZ_CHECK, items, agents.az_verdict, agents.AGENTS,
-                         refused_agents=tasks.agent_ids(agents.DEEP_STEP))
+                         refused_agents=tasks.agent_ids(agents.DEEP_STEP), missing=agents.no_az)
     passed, failed = [], []
     for item, p in zip(items, people):
         v = verdicts[item["id"]]
-        if v["verdict"] == "FALSE":
-            failed.append(dict(p, removed="final check FALSE: " + v["reason"].strip()))
+        if v["verdict"] == "FALSE":              # also a row no agent checked in time
+            failed.append(dict(p, removed=v["reason"] if v.get("not_checked")
+                               else "final check FALSE: " + v["reason"].strip()))
             continue
         verified = v["link_status"] == "verified"
         files = [agents.az_file(v.get(k), item) for k in ("evidence_file", "link_file")]
@@ -99,17 +102,6 @@ def files_of(p):
 
 
 # ---- step 10 -----------------------------------------------------------------------------
-
-def missing_part(p):
-    """The part of this row's template that the reply did not give, or None."""
-    if p["type"] == "recommendation":
-        return None if p.get("quote", "").strip() else "no quote"
-    if p["type"] in ("paper", "patent"):
-        return None if p.get("title", "").strip() else "no title"
-    if p["type"] == "entry":
-        return None if p.get("title", "").strip() and p.get("quote", "").strip() else "no title or quote"
-    return None if p.get("role") and p.get("company") else "no role or company"
-
 
 def first_sentence(quote):
     m = re.match(r"\s*(.+?[.!?])(\s|$)", quote, re.S)
@@ -235,6 +227,8 @@ def flags(p):
         said.append("link removed by the deep check: " + p["link_removed"])
     if p["az"]["link"] and slug_of(p["az"]["link"]) != slug_of(p["link"]):
         said.append("link added/changed")
+    if p["link"] and not p["az"]["link"]:        # the A-Z check did not verify the engine's link
+        said.append("engine link not verified: " + p["link"])
     if p["az"]["strength"] == "weak":
         said.append("weak tie")
     return "; ".join(said)
@@ -249,7 +243,9 @@ def sheet_rows(rows, part_rank):
         filled.append({
             "investor_name": p["investor"], "firm": p.get("firm", ""), "rank": rank[id(p)],
             "person": p["name"], "linkedin": az["link"], "warm_no_screen": True,
-            "evidence_count": len(keys), "sources": p["type"], "flags": flags(p), "reason": az["reason"],
+            "evidence_count": len(keys),
+            "sources": p.get("tie") or p["type"] if p.get("source_part") == "raw_search" else p["type"],
+            "flags": flags(p), "reason": az["reason"],
             "raw_keys": ",".join(key[:16] for key in keys), "linkedin_status": az["link_status"],
             "linkedin_reason": az["link_reason"], "source_part": p.get("source_part", "engine"),
             "part_rank": part_rank[id(p)], "investor_key": slug_of(p["investor_linkedin"]),

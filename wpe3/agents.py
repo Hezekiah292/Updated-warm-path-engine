@@ -59,15 +59,17 @@ QUOTE_LIMIT = 300        # a quote of the deep search or the A-Z check is at mos
 DEEP_STEP, AZ_STEP = "step8b_deep_search", "step9_az_check"
 DEEP_TIES = TIES + ("recommendation",)
 DEEP_SEARCH = (
-    "Raw-file deep search. Each item is one saved reply of this run (file; its text is in "
-    "reply_text) with the investors it was asked for (investors), each with their current warm "
+    "Raw-file deep search. Each item is one saved reply of this run (file: read it; its text is "
+    "not in the batch) with the investors it was asked for (investors), each with their current warm "
     "paths (warm_paths: name and linkedin). For each saved reply: (a) MISSED warm paths: real "
     "people tied to the investor: co-author, co-inventor, co-founder, team/colleague at the same "
     "firm/company, wrote/received a LinkedIn recommendation, people an investor's profile entry "
     "is about, or who gave the award, not already a warm path for that investor "
     '(case/accent-insensitive, middle initials, "Last, First"). The tie is shown by text '
     "mentioning both the person and the investor (or the investor's own profile/entry). Give an "
-    "exact quote (at most 300 characters) and the file. Never the investor, "
+    "exact quote (at most 300 characters) and the file. At the moment you find the name, also "
+    "find that person's linkedin.com/in/ link in the file and quote it (link, link_quote). "
+    "Never the investor, "
     "journalists/interviewers, portfolio founders with no tie, guesses. (b) LINKEDIN LINKS for "
     "warm paths without a link and for missed people: a linkedin.com/in/ URL in the file that "
     "clearly belongs to that person (name fields match, recommendation givenBy/link, or search "
@@ -77,7 +79,10 @@ DEEP_SEARCH = (
     'is one of "author", "inventor", "cofounder", "team", "recommendation", "subject" (the '
     'entry is about the person) or "award" (the person gave the award); "link" and '
     '"link_quote" of a missed person are left out or empty when the file has no link for '
-    "them; empty lists when the reply gives nothing. The verdict file is "
+    'them; a missed person may also carry, each copied from the file and left out when the '
+    'file does not say: "company" (cofounder or team), "title", "journal", "year", "number" '
+    'and "part" (author or inventor); empty lists when the reply gives nothing. The verdict '
+    "file is "
     '{"agent_id": your own id, "verdicts": [...]}. The engine checks: quotes and links are '
     "verbatim (whitespace aside) in the cited file; links only for current warm paths without "
     "a link.")
@@ -92,7 +97,7 @@ AZ_CHECK = (
     "family/close personal relationship stated, gave the investor an award); else FALSE with "
     "reason. 2. evidence_quote (at most 300 characters, verbatim) and evidence_file, required "
     "for TRUE. 3. link: the current link (link) or a candidate link (candidate_links) only if a "
-    "raw file clearly ties it to THIS person; output link, link_status (verified, none or "
+    "raw file clearly ties it to THIS person, never any other link; output link, link_status (verified, none or "
     "rejected), link_reason, link_quote, link_file. 4. For TRUE: tie, personal_relationship, "
     'project, hook, opener (one sentence starting "I saw " + a specific thing from the raw '
     "files, then why reaching out about an intro to the investor), strength (\"strong\" = "
@@ -106,7 +111,8 @@ AZ_CHECK = (
     '"project", "hook", "opener", "strength"}. The verdict file is {"agent_id": your own id, '
     '"verdicts": [...]}; an agent_id that is in a deep-search verdict file is refused. The '
     "engine checks: a TRUE evidence_quote is verbatim (whitespace aside) in evidence_file; "
-    "link_quote is verbatim in link_file and contains the /in/ slug or the person's name.")
+    "a verified link is the row's link or one of its candidate_links; link_quote is verbatim "
+    "in link_file and contains the /in/ slug or the person's name.")
 LINK_STATUS = ("verified", "none", "rejected")
 STRENGTHS = ("strong", "medium", "weak")
 
@@ -248,6 +254,9 @@ def deep_search_verdict(v, item):
             return False
         if m.get("link") and not (link_verbatim(m["link"], path) and verbatim(m.get("link_quote"), path)):
             return False
+        if not all(isinstance(m[k], str) and squash(m[k]) in file_words(path)
+                   for k in ("company",) + AUTHORING if k in m):
+            return False
     for found in v["links"]:
         if not cited(found) or not link_verbatim(found.get("link"), path):
             return False
@@ -276,7 +285,8 @@ def az_file(path, item):
 def az_verdict(v, item):
     """FALSE needs its reason. TRUE needs an evidence quote that is verbatim in its evidence
     file, the outreach columns, a strength, and a link status; a verified link needs a quote
-    that is verbatim in its link file and holds the link's /in/ slug or the person's name."""
+    that is verbatim in its link file and holds the link's /in/ slug or the person's name, and
+    it must be the row's own link or one of its candidates."""
     if v.get("verdict") == "FALSE":
         return isinstance(v.get("reason"), str) and bool(v["reason"].strip())
     if v.get("verdict") != "TRUE" or not isinstance(v.get("reason", ""), str):
@@ -294,6 +304,9 @@ def az_verdict(v, item):
         return False
     if v["link_status"] != "verified":
         return True
+    own = {slug_of(link) for link in [item.get("link")] + list(item.get("candidate_links", [])) if link}
+    if slug_of(v.get("link") if isinstance(v.get("link"), str) else "") not in own:
+        return False                          # only the row's own link or one of its candidates
     link_file = az_file(v.get("link_file"), item)
     if not link_file or not link_verbatim(v.get("link"), link_file) or not verbatim(v.get("link_quote"), link_file):
         return False
@@ -302,11 +315,61 @@ def az_verdict(v, item):
         flat(norm(item[k])) in quote for k in ("name", "name_as_found") if item.get(k))
 
 
+NOT_CHECKED = "not checked: no valid agent verdict in time"
+
+
+def no_review(item):
+    """Name review with no valid verdict in time: the name is not kept, the reply gives no names."""
+    if item.get("kind") == "reply":
+        return {"names": []}
+    return {"verdict": "delete", "reason": "not reviewed: no valid agent verdict in time"}
+
+
+def no_searches(item):
+    return {"searches": []}
+
+
+def no_check(item):
+    return {"verdict": "remove", "reason": NOT_CHECKED}
+
+
+def no_deep_check(item):
+    return {"verdict": "DROP_ROW", "quote": NOT_CHECKED}
+
+
+def no_finding(item):
+    return {"missed": [], "links": []}
+
+
+def no_az(item):
+    return {"verdict": "FALSE", "reason": NOT_CHECKED, "not_checked": True}
+
+
+def item_key(item):
+    """What an item's verdict is kept under: its own "key", or else its content without its
+    id, so a renumbered item keeps its verdict and a changed one is asked again."""
+    if item.get("key"):
+        return str(item["key"])
+    content = {k: v for k, v in item.items() if k != "id"}
+    return hashlib.sha256(json.dumps(content, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+
 class AgentTasks:
-    def __init__(self, out, say, sleep=time.sleep, on_written=None):
+    """`deadline` is the bell: no wait for verdicts goes on after it. `batch_limit` is the
+    seconds one batch may take from the moment its wait starts. When either runs out, the
+    items with no valid verdict get the step's `missing` verdict, logged, and the run moves
+    on. Every valid verdict is kept per item under <out>/agent_verdicts/<step>/, so after a
+    restart only the items that are new or changed are asked again."""
+
+    def __init__(self, out, say, sleep=time.sleep, on_written=None, now=time.time, deadline=None,
+                 batch_limit=None, log=None):
         self.folder = os.path.join(out, "agent_tasks")
-        self.say, self.sleep = say, sleep
+        self.kept = os.path.join(out, "agent_verdicts")
+        self.say, self.sleep, self.now = say, sleep, now
+        self.deadline, self.batch_limit = deadline, batch_limit
+        self.log = log or (lambda event, **facts: None)
         self.on_written = on_written or (lambda step, folder: None)
+        self.written = {}                    # verdict file -> when its batch was written
 
     def write(self, step, instructions, items, agents=AGENTS):
         """Write the step's batch files; return the paths of the verdict files to wait for."""
@@ -322,72 +385,191 @@ class AgentTasks:
             with open(os.path.join(folder, name + ".json"), "w", encoding="utf-8") as f:
                 f.write(text)
             waiting.append((os.path.join(folder, name + ".verdict.json"), batch["items"]))
+            self.written[waiting[-1][0]] = self.now()
         if waiting:
             self.say("Agent task %s: %d batch files in %s. For each batch_NN_X.json write "
                      "batch_NN_X.verdict.json: {\"verdicts\": [...]}." % (step, count, folder))
             self.on_written(step, folder)
         return waiting
 
-    def verdicts(self, waiting, valid, refused_agents=None):
+    def verdicts(self, waiting, valid, refused_agents=None, missing=None, step=None):
         """Pause until every batch has a verdict file with a valid verdict for each of its
-        items; return the verdicts by item id. With `refused_agents` (a set, maybe empty) every
-        verdict file must carry its "agent_id", and one in the set is refused."""
+        items, or until the batch's time is up (the deadline, the batch limit); return the
+        verdicts by item id. With `refused_agents` (a set, maybe empty) every verdict file
+        must carry its "agent_id", and one in the set is refused. With `step`, each valid
+        verdict is kept per item. When the time is up, an item with no valid verdict gets
+        `missing(item)`, which is logged and not kept."""
         by_id, told = {}, set()
+        started = self.now()
         while waiting:
-            path, items = waiting[0]
-            found = read_verdicts(path, items, valid, refused_agents)
-            if isinstance(found, dict):
-                by_id.update(found)
-                waiting = waiting[1:]
-            else:
-                if found and (path, found) not in told:
-                    told.add((path, found))
-                    self.say("%s: %s. Waiting for it to be corrected." % (path, found))
+            still = []
+            for path, items in waiting:
+                good, wrong, agent = read_batch(path, items, valid, refused_agents)
+                for item in items:
+                    if item["id"] in good and item["id"] not in by_id:
+                        by_id[item["id"]] = good[item["id"]]
+                        if step:
+                            self.keep(step, item, good[item["id"]], agent)
+                left = [item for item in items if item["id"] not in by_id]
+                late = self.late(path, started) if left else None
+                for item in left if late else []:
+                    by_id[item["id"]] = dict(self.missed(missing, item, step, path, late, wrong), id=item["id"])
+                if left and not late:
+                    still.append((path, items))
+                    if wrong and (path, wrong) not in told:
+                        told.add((path, wrong))
+                        self.say("%s: %s. Waiting for it to be corrected." % (path, wrong))
+            waiting = still
+            if waiting:
                 self.sleep(LOOK_EVERY)
         return by_id
 
-    def ask(self, step, instructions, items, valid, agents=AGENTS, refused_agents=None):
-        return self.verdicts(self.write(step, instructions, items, agents), valid, refused_agents)
+    def late(self, path, started):
+        """Why a batch's wait is over ("the bell", "the batch time limit"), or None while it
+        may go on. The batch's time counts from when it was written; for a batch written by
+        an earlier process, from the start of this wait."""
+        if self.deadline is not None and self.now() >= self.deadline:
+            return "the bell"
+        since = self.written.get(path, started)
+        if self.batch_limit is not None and self.now() - since >= self.batch_limit:
+            return "the batch time limit"
+        return None
 
-    def agent_ids(self, step):
-        """Every agent_id in the step's verdict files."""
-        found = set()
+    def missed(self, missing, item, step, path, late, wrong):
+        """The verdict of an item that got no valid verdict in time; logged and said."""
+        if missing is None:
+            raise TimeoutError("%s: no valid verdict for item %s at %s" % (path, item["id"], late))
+        why = "%s at %s" % (wrong or "no verdict file", late)
+        self.log("agent verdict missing: the item is dropped", step=step, item=item["id"], batch=path, why=why)
+        self.say("%s: item %s has no valid verdict (%s). The run moves on without it." % (path, item["id"], why))
+        return missing(item)
+
+    # ---- verdicts kept per item ----------------------------------------------------------
+
+    def kept_path(self, step, item):
+        name = hashlib.sha256(item_key(item).encode()).hexdigest()[:32]
+        return os.path.join(self.kept, step, name + ".json")
+
+    def keep(self, step, item, verdict, agent):
+        path = self.kept_path(step, item)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            json.dump({"key": item_key(item), "agent_id": agent, "verdict": verdict}, f, ensure_ascii=False)
+        os.replace(path + ".tmp", path)
+
+    def known(self, step, items, valid, refused_agents=None):
+        """The verdicts these items already have, by item id: the kept ones, after the verdict
+        files of earlier batches are read for them. Each must still be valid for the item as
+        it is now, and its agent must not be refused."""
+        self.read_earlier(step, items, valid, refused_agents)
+        found = {}
+        for item in items:
+            try:
+                with open(self.kept_path(step, item), encoding="utf-8") as f:
+                    saved = json.load(f)
+            except (OSError, ValueError):
+                continue
+            verdict = saved.get("verdict") if isinstance(saved, dict) else None
+            if not isinstance(verdict, dict) or agent_problem(saved.get("agent_id"), refused_agents):
+                continue
+            verdict = dict(verdict, id=item["id"])
+            if valid(verdict, item):
+                found[item["id"]] = verdict
+        return found
+
+    def read_earlier(self, step, items, valid, refused_agents):
+        """Keep the valid verdicts that earlier batches of this step already have for these
+        items: an agent's work on a batch is not lost when the batches are cut anew."""
         folder = os.path.join(self.folder, step)
+        current = {item_key(item): item for item in items}
         for name in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
-            if not name.endswith(".verdict.json"):
+            if not name.startswith("batch_") or name.endswith(".verdict.json") or not name.endswith(".json"):
                 continue
             try:
                 with open(os.path.join(folder, name), encoding="utf-8") as f:
-                    data = json.load(f)
-            except (OSError, ValueError):
+                    old = [i for i in json.load(f)["items"] if item_key(i) in current]
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
                 continue
-            if isinstance(data, dict) and isinstance(data.get("agent_id"), str):
-                found.add(data["agent_id"].strip())
+            path = os.path.join(folder, name[:-len(".json")] + ".verdict.json")
+            good, _, agent = read_batch(path, old, lambda v, i: valid(v, current[item_key(i)]), refused_agents)
+            for item in old:
+                if item["id"] in good:
+                    self.keep(step, current[item_key(item)], good[item["id"]], agent)
+
+    def begin(self, step, instructions, items, agents=AGENTS, valid=None, refused_agents=None):
+        """Write batch files for the items that have no kept verdict; returns what end() needs."""
+        known = self.known(step, items, valid, refused_agents)
+        todo = [item for item in items if item["id"] not in known]
+        return step, known, self.write(step, instructions, todo, agents)
+
+    def end(self, begun, valid, refused_agents=None, missing=None):
+        step, known, waiting = begun
+        return dict(known, **self.verdicts(waiting, valid, refused_agents, missing, step))
+
+    def ask(self, step, instructions, items, valid, agents=AGENTS, refused_agents=None, missing=None):
+        return self.end(self.begin(step, instructions, items, agents, valid, refused_agents),
+                        valid, refused_agents, missing)
+
+    def agent_ids(self, step):
+        """Every agent_id in the step's verdict files, and in its kept verdicts."""
+        found = set()
+        for folder, ending in ((os.path.join(self.folder, step), ".verdict.json"),
+                               (os.path.join(self.kept, step), ".json")):
+            for name in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
+                if not name.endswith(ending):
+                    continue
+                try:
+                    with open(os.path.join(folder, name), encoding="utf-8") as f:
+                        data = json.load(f)
+                except (OSError, ValueError):
+                    continue
+                if isinstance(data, dict) and isinstance(data.get("agent_id"), str):
+                    found.add(data["agent_id"].strip())
         return found
 
 
-def read_verdicts(path, items, valid, refused_agents=None):
-    """The verdicts by id; None while the file is not there; a text saying what is wrong."""
+def agent_problem(agent, refused_agents):
+    """What is wrong with a verdict file's agent_id, or None; nothing when none is required."""
+    if refused_agents is None:
+        return None
+    if not isinstance(agent, str) or not agent.strip():
+        return 'no "agent_id"'
+    if agent.strip() in refused_agents:
+        return "agent_id %s did the raw-file deep search: refused" % agent.strip()
+    return None
+
+
+def read_batch(path, items, valid, refused_agents=None):
+    """(the valid verdicts by item id, what is wrong or None, the file's agent_id). While the
+    file is not there: ({}, None, None). One wrong item does not undo the valid ones."""
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
     except FileNotFoundError:
-        return None
-    except ValueError:
-        return "not valid JSON"
+        return {}, None, None
+    except (OSError, ValueError):
+        return {}, "not valid JSON", None
     listed = data.get("verdicts") if isinstance(data, dict) else None
     if not isinstance(listed, list) or not all(isinstance(v, dict) for v in listed):
-        return 'no "verdicts" list'
-    if refused_agents is not None:
-        agent = data.get("agent_id")
-        if not isinstance(agent, str) or not agent.strip():
-            return 'no "agent_id"'
-        if agent.strip() in refused_agents:
-            return "agent_id %s did the raw-file deep search: refused" % agent.strip()
+        return {}, 'no "verdicts" list', None
+    agent = data.get("agent_id")
+    if agent_problem(agent, refused_agents):
+        return {}, agent_problem(agent, refused_agents), None
     by_id = {v.get("id"): v for v in listed}
+    good, wrong = {}, None
     for item in items:
         if item["id"] not in by_id:
-            return "no verdict for item %s" % item["id"]
-        if not valid(by_id[item["id"]], item):
-            return "the verdict for item %s is not complete" % item["id"]
-    return {item["id"]: by_id[item["id"]] for item in items}
+            wrong = wrong or "no verdict for item %s" % item["id"]
+        elif not valid(by_id[item["id"]], item):
+            wrong = wrong or "the verdict for item %s is not complete" % item["id"]
+        else:
+            good[item["id"]] = by_id[item["id"]]
+    return good, wrong, agent.strip() if isinstance(agent, str) else None
+
+
+def read_verdicts(path, items, valid, refused_agents=None):
+    """The verdicts by id; None while the file is not there; a text saying what is wrong."""
+    if not os.path.exists(path):
+        return None
+    good, wrong, _ = read_batch(path, items, valid, refused_agents)
+    return wrong or good

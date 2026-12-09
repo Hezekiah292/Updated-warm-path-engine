@@ -10,7 +10,13 @@ import urllib.error
 import urllib.request
 from collections import namedtuple
 
+from .people import dicts_in
+
 API = "https://api.monid.ai"
+# Monid's run list, for a call that went out and got no run id. Its path is in none of the
+# project's saved hints, and it is not guessed (rule 2): None until the user gives it. While
+# it is None the lookup fails, so such a call is not sent again (logged).
+RUN_LIST_PATH = None
 OVERSPEND_OK = 5.0       # going over the budget is fine if the overspend is $5 or less
 STOP_AFTER = 20          # a call type is checked for its stop only after 20 calls
 REPEATS_OVER = 0.20      # more than 20% repeats stops the call type
@@ -40,11 +46,18 @@ def tool_id(tool):
 
 # ---- the real transport ------------------------------------------------------------------
 
+class Unanswered(OSError):
+    """The request went out and no answer of Monid's own came back (a 502 or 504 of the
+    gateway, a 5xx with no Monid error code): the call may have been accepted. It is treated
+    as sent with no run id, never as not run."""
+
+
 class Monid:
     """Monid over HTTPS. The key comes from MONID_API_KEY and is never printed."""
 
     def __init__(self, request=None, sleep=time.sleep):
         self.request, self.sleep = request or _request, sleep
+        self.past_bell = lambda: False        # the client sets it: polling stops at the bell
 
     def send(self, provider, endpoint, tool_input, on_run=lambda run_id: None):
         """Send one call and return its final reply. `on_run` gets the run's id as soon as
@@ -59,12 +72,28 @@ class Monid:
         """Ask Monid for a run's record (its final reply, with what it charged)."""
         return self._final({"runId": run_id})
 
+    def find_run(self, provider, endpoint, tool_input):
+        """Look a call up in Monid's run list: the id of a run with the same provider,
+        endpoint and exact input (a COMPLETED one first), or None when the list has none.
+        Raises when the list cannot be asked."""
+        if RUN_LIST_PATH is None:
+            raise LookupError("the path of Monid's run list is not known")
+        same = [run for run in dicts_in(self.request("GET", RUN_LIST_PATH))
+                if run.get("runId") and run.get("provider") == provider and run.get("endpoint") == endpoint
+                and isinstance(run.get("input"), dict) and given(run["input"]) == given(tool_input)]
+        same.sort(key=lambda run: run.get("status") != "COMPLETED")
+        return same[0]["runId"] if same else None
+
     def _final(self, reply):
+        """Poll until the run is final. Monid is asked at least once; after that the polling
+        stops at the bell, and after POLL_TIMES polls."""
         polls = 0
         while reply.get("runId") and reply.get("status") not in FINAL:
             if polls == POLL_TIMES:
                 raise TimeoutError("the run did not finish")
             if polls:
+                if self.past_bell():
+                    raise TimeoutError("the run did not finish before the bell")
                 self.sleep(POLL_SECONDS)
             polls += 1
             try:
@@ -72,6 +101,11 @@ class Monid:
             except (NoCall, OSError):
                 pass                          # the run is accepted: keep asking for its reply
         return reply
+
+
+def given(tool_input):
+    """A call's input without its empty parts, as Monid may list it with them filled in."""
+    return {k: v for k, v in tool_input.items() if v not in ({}, None)}
 
 
 def _request(method, path, payload=None):
@@ -91,7 +125,9 @@ def _request(method, path, payload=None):
         code = body.get("errorCode")
         if error.code == 429 or code == "RATE_LIMITED":
             raise RateLimited("rate limited", wait_named(body)) from None
-        raise Refused("refused: HTTP %s %s" % (error.code, code or ""), error.code) from None
+        if error.code == 503 or code or 400 <= error.code < 500:
+            raise Refused("refused: HTTP %s %s" % (error.code, code or ""), error.code, code) from None
+        raise Unanswered("HTTP %s with no Monid error code" % error.code) from None
 
 
 def wait_named(body):
@@ -101,11 +137,12 @@ def wait_named(body):
 
 
 class Refused(NoCall):
-    """Monid answered with an error and did not run the call; `status` is the HTTP status."""
+    """Monid answered with an error and did not run the call; `status` is the HTTP status
+    and `code` Monid's own error code, when it gave one."""
 
-    def __init__(self, message, status=0):
+    def __init__(self, message, status=0, code=None):
         super().__init__(message)
-        self.status = status
+        self.status, self.code = status, code
 
 
 def completed(reply):
@@ -185,10 +222,11 @@ class Store:
             json.dump(saved, f, ensure_ascii=False)
         os.replace(self.path(key, "tmp"), self.path(key))
 
-    def mark_sent(self, key, run_id=None):
-        """Note that the call went out, and its run id once Monid gives one."""
+    def mark_sent(self, key, run_id=None, resent=False):
+        """Note that the call went out, its run id once Monid gives one, and whether this is
+        the one re-send of a call that had no run id."""
         with open(self.path(key, "sent.tmp"), "w", encoding="utf-8") as f:
-            json.dump({"runId": run_id}, f)
+            json.dump({"runId": run_id, "resent": resent}, f)
         os.replace(self.path(key, "sent.tmp"), self.path(key, "sent"))   # never a half-written file
 
     def unmark_sent(self, key):
@@ -201,6 +239,14 @@ class Store:
                 return json.load(f).get("runId")
         except (FileNotFoundError, ValueError):
             return self.old.run_id.get(key) if self.old else None
+
+    def resent_before(self, key):
+        """Was this call already sent again once for having no run id?"""
+        try:
+            with open(self.path(key, "sent"), encoding="utf-8") as f:
+                return bool(json.load(f).get("resent"))
+        except (FileNotFoundError, ValueError):
+            return False
 
     def sent_before(self, key):
         return os.path.exists(self.path(key, "sent"))
@@ -333,7 +379,9 @@ class Client:
         self.store, self.budget, self.stops = store, budget, stops
         self.bell, self.monid, self.now, self.sleep = bell, monid, now, sleep
         self.log = log or (lambda event, **facts: None)
-        self.resent = 0              # calls sent again: Monid's record showed no charge
+        self.resent = 0              # calls sent again: no charge, or not in Monid's run list
+        self.again = set()           # keys sent again once after the run list had no such run
+        monid.past_bell = lambda: now() >= bell      # polling Monid stops at the bell
         self.in_flight = {}          # key -> Event, for a call that is out right now
         self.lock = threading.Lock()
 
@@ -368,53 +416,66 @@ class Client:
     def _call(self, key, tool, tool_input):
         saved = self.store.get(key)
         if saved is None and (self.store.sent_before(key) or self.store.open_run(key)):
-            saved = self.earlier_run(key, tool, tool_input)      # None: sent again, below
+            try:
+                saved = self.earlier_run(key, tool, tool_input)  # None: sent again, below
+            except NoCall as why:                 # a charge Monid's record shows is counted
+                self.budget.settle(tool, 0.0, getattr(why, "charge", None))
+                raise
+            if saved is not None:                 # a recovered record: its charge is counted
+                self.budget.settle(tool, 0.0, charge_of(saved))
         if saved is not None:
             return Reply(key, saved.get("output"), False)
         if self.now() >= self.bell:
             raise NoCall("bell: no new calls")
         if not self.stops.allow(tool):
             raise NoCall("call type stopped")
-        held = self.budget.hold(tool)
+        held, settled = self.budget.hold(tool), False
         try:
             while True:
                 if self.now() >= self.bell:       # the bell rang while this call waited
                     raise NoCall("bell: no new calls")
-                self.store.mark_sent(key)
+                resent = key in self.again
+                self.store.mark_sent(key, resent=resent)
                 try:
-                    reply = self.monid.send(tool.provider, tool.endpoint, tool_input,
-                                            on_run=lambda run_id: self.store.mark_sent(key, run_id))
+                    reply = self.monid.send(
+                        tool.provider, tool.endpoint, tool_input,
+                        on_run=lambda run_id: self.store.mark_sent(key, run_id, resent))
                 except (RateLimited, Refused):
                     self.store.unmark_sent(key)   # Monid did not run it
                     raise
                 except Exception as error:        # it went out and no reply came back
                     self.log("no reply yet", tool=tool_id(tool), why=type(error).__name__)
                     reply = self.earlier_run(key, tool, tool_input)
-                    if reply is None:             # not charged: sent again, after a pause
+                    if reply is None:             # sent again, after a pause
                         self.sleep(POLL_SECONDS)
                         continue
                 break
+            charge = charge_of(reply)
+            if charge is None:
+                self.log("reply states no charge", tool=tool_id(tool))
+            self.budget.settle(tool, held, charge)
+            settled = True
         except NoCall as why:                     # a charge Monid's record shows is counted
             self.budget.settle(tool, held, getattr(why, "charge", None))
+            settled = True
             raise
-        charge = charge_of(reply)
-        if charge is None:
-            self.log("reply states no charge", tool=tool_id(tool))
-        self.budget.settle(tool, held, charge)
+        finally:
+            if not settled:                       # any other error: the held money is released
+                self.budget.settle(tool, held)
         if not completed(reply):                  # not a reply to reuse: it is not saved
             raise NoCall("Monid's reply says %s: not saved" % reply.get("status"))
         self.store.save(key, tool, tool_input, reply)
         return Reply(key, reply.get("output"), True)
 
     def earlier_run(self, key, tool, tool_input):
-        """A call that went out and has no saved reply. Nobody is asked (user, 9 Dec). With a
-        run id, Monid is asked for the run's record: a COMPLETED record is the reply; a record
-        that is not COMPLETED and shows a charge of 0 means the call is sent again (None).
-        With no run id, with a charge, or with no record before the bell, the call is not
-        sent again: NoCall."""
-        run_id = self.store.open_run(key)
-        if not run_id:
-            raise NoCall("sent before with no reply and no run id: not sent again")
+        """A call that went out and has no saved reply. Nobody is asked (user, 9 Dec). With no
+        run id the call is looked up in Monid's run list (listed_run). With a run id, Monid is
+        asked for the run's record: a COMPLETED record is the reply; a record that is not
+        COMPLETED and shows a charge of 0 means the call is sent again (None). With a charge,
+        or with no record before the bell, the call is not sent again: NoCall."""
+        run_id = self.store.open_run(key) or self.listed_run(key, tool, tool_input)
+        if run_id is None:
+            return None                           # not in Monid's run list: sent again once
         record = self.record_of(run_id, tool)
         if record is None:
             raise NoCall("Monid gave no record of run %s before the bell: not sent again" % run_id)
@@ -430,6 +491,31 @@ class Client:
             self.resent += 1
         self.log("sent again: Monid's record shows no charge", tool=tool_id(tool), run=run_id,
                  status=record.get("status"))
+        return None
+
+    def listed_run(self, key, tool, tool_input):
+        """A call with a sent marker and no run id is looked up in Monid's run list (user,
+        9 Dec). A matching run: its id, kept with the marker. No match: the call is sent again
+        once (None), never a second time. The lookup fails: the call is not sent again."""
+        try:
+            run_id = self.monid.find_run(tool.provider, tool.endpoint, tool_input)
+        except Exception as error:
+            self.log("run list lookup failed: not sent again", tool=tool_id(tool),
+                     why="%s: %s" % (type(error).__name__, error))
+            raise NoCall("sent before with no run id, and Monid's run list could not be asked: "
+                         "not sent again") from None
+        again = key in self.again or self.store.resent_before(key)
+        if run_id:
+            self.log("run found in Monid's run list", tool=tool_id(tool), run=run_id)
+            self.store.mark_sent(key, run_id, again)
+            return run_id
+        if again:
+            raise NoCall("sent again once already, and Monid's run list has no such run: "
+                         "not sent again")
+        with self.lock:
+            self.again.add(key)
+            self.resent += 1
+        self.log("sent again once: Monid's run list has no such run", tool=tool_id(tool))
         return None
 
     def record_of(self, run_id, tool):

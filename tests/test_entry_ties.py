@@ -23,7 +23,6 @@ class EntryTies(unittest.TestCase):
              "quote": "A study of N. Dorsky and Jerome Hiler."}
         self.assertEqual(output.hook(p), "A study of N. Dorsky and Jerome Hiler.")
         self.assertIn("Empty Vessels", output.opener(p))
-        self.assertIsNone(output.missing_part(p))
         self.assertEqual(output.strength(p), "strong")
 
     def test_agents_may_pull_subject_and_award_ties(self):

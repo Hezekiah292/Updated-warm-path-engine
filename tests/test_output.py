@@ -134,11 +134,8 @@ class Step10Templates(unittest.TestCase):
         self.assertEqual(output.strength(person(type="patent", authors=0)), "weak")   # list size unknown
         self.assertEqual(output.strength(person(type="company", role="Team member", company="X")), "weak")
 
-    def test_a_template_with_a_missing_part(self):
-        self.assertEqual(output.missing_part(person(type="recommendation", quote=" ")), "no quote")
-        self.assertEqual(output.missing_part(person(title="")), "no title")
-        self.assertEqual(output.missing_part(person(type="company", role="Co-founder", company="")), "no role or company")
-        self.assertIsNone(output.missing_part(person()))
+    def test_no_row_is_dropped_for_a_missing_template_part_any_more(self):
+        self.assertFalse(hasattr(output, "missing_part"))
 
 
 def passed(name="Jane Doe", link="https://www.linkedin.com/in/jane-doe-1", strength="strong", files=(), **more):
@@ -238,6 +235,10 @@ class Step11FinalFile(unittest.TestCase):
         added = passed(link="")
         added["az"]["link"] = "https://www.linkedin.com/in/jane-doe-1"
         self.assertEqual(output.flags(added), "link added/changed")
+        unverified = passed()
+        unverified["az"].update(link="", link_status="none")
+        self.assertEqual(output.flags(unverified), "engine link not verified: https://www.linkedin.com/in/jane-doe-1")
+        self.assertEqual(output.flags(passed(link="")), "")              # the engine had no link either
         noted = passed(source_part="raw_search", note="previously dropped: a firm", strength="weak")
         self.assertEqual(output.flags(noted), "new from raw-file search; previously dropped: a firm; weak tie")
 
@@ -253,7 +254,9 @@ class FinalAZCheck(unittest.TestCase):
         self.out = tempfile.mkdtemp()
         self.store = Store(tempfile.mkdtemp())
         self.store.save("k1", None, None, {"output": {"snippet": "Paul Kudlow and Jane Doe wrote Paper X",
-                                                      "url": "https://www.linkedin.com/in/jane-doe-1"}})
+                                                      "url": "https://www.linkedin.com/in/jane-doe-1",
+                                                      "others": ["Jane Doe https://www.linkedin.com/in/jane-doe-99",
+                                                                 "https://www.linkedin.com/in/jane-doe-cand"]}})
         self.store.save("k2", None, None, {"output": {"text": "An Award, given to Paul Kudlow by Ann Lee"}})
 
     def tasks(self, agent, said=None):
@@ -302,6 +305,13 @@ class FinalAZCheck(unittest.TestCase):
                       dict(true, link_file="k2.json")):
             self.assertFalse(az_verdict(wrong, item), wrong)
         self.assertTrue(az_verdict(dict(true, link_quote="Paul Kudlow and Jane Doe"), item))   # the person's name
+        namesake = dict(true, link="https://www.linkedin.com/in/jane-doe-99",                  # in the file, with her
+                        link_quote="Jane Doe https://www.linkedin.com/in/jane-doe-99")         # name, but not the row's
+        self.assertFalse(az_verdict(namesake, item))
+        candidate = dict(true, link="https://www.linkedin.com/in/jane-doe-cand",
+                         link_quote="https://www.linkedin.com/in/jane-doe-cand")
+        self.assertFalse(az_verdict(candidate, item))
+        self.assertTrue(az_verdict(candidate, dict(item, candidate_links=["https://www.linkedin.com/in/jane-doe-cand"])))
 
     def test_the_verdict_file_must_carry_an_agent_id_and_not_one_of_the_deep_search(self):
         from wpe3 import agents
@@ -359,6 +369,9 @@ class DeepSearchVerdict(unittest.TestCase):
         self.assertTrue(self.ok())                           # the reply gives nothing
         self.assertTrue(self.ok([dict(self.missed, link="", link_quote="")]))
         self.assertTrue(self.ok([dict(self.missed, quote="his colleague\n  Grace Hopper")]))     # whitespace aside
+        self.assertTrue(self.ok([dict(self.missed, company="TrendMD")]))         # a field the verdict may carry
+        self.assertFalse(self.ok([dict(self.missed, company="Turing Labs")]))    # not in the file
+        self.assertFalse(self.ok([dict(self.missed, title="Paper Q")]))
         for wrong in (dict(self.missed, quote="his friend Grace Hopper"), dict(self.missed, quote="His Colleague Grace Hopper"),
                       dict(self.missed, quote=""), dict(self.missed, file="k2.json"), dict(self.missed, investor="Bob Stone"),
                       dict(self.missed, tie="friend"), dict(self.missed, name="Paul Kudlow"), dict(self.missed, name=" "),

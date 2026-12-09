@@ -29,7 +29,8 @@ INDUSTRY_SITES = ["pubmed.ncbi.nlm.nih.gov", "pmc.ncbi.nlm.nih.gov", "patents.go
                   "fortune.com", "geekwire.com", "techcrunch.com", "thenextweb.com"]
 
 # The only tools that continue by default when their call-type stop trips (user, 9 Dec).
-CONTINUE_BY_DEFAULT = {tool_id(PAGE), tool_id(SALES_NAVIGATOR), tool_id(AI_OVERVIEW)}
+CONTINUE_BY_DEFAULT = {tool_id(PAGE), tool_id(SALES_NAVIGATOR), tool_id(AI_OVERVIEW),
+                       tool_id(DUCKDUCKGO), tool_id(PROFILE), tool_id(PAGE_2)}
 
 LINKED_STOP = 30         # 30 linked per investor stops link-finding for that investor
 FEW_WARM_PATHS = 9       # investors with 9 or fewer warm paths get the other sources
@@ -155,26 +156,34 @@ class Engine:
         """One call; None when it was not made (logged with the reason). A rate-limited source
         call (steps 2, 3, 7) waits the seconds Monid names and is sent again, until the bell.
         A rate-limited link call (step 6) is not: the person goes on to the next tool."""
-        tries = 0
+        tries = limited = 0
         while True:
             try:
                 reply = self.client.call(tool, tool_input)
             except RateLimited as limit:
                 again = source and limit.wait is not None
                 wait = max(1, limit.wait or 0)                     # never a loop with no pause
-                if again and self.client.now() + wait < self.client.bell:
+                if again and limited < RATE_LIMIT_TRIES and self.client.now() + wait < self.client.bell:
+                    limited += 1                                   # at most 3 waits for one call
                     self.sleep(wait)
                     continue
+                other = again and limited >= RATE_LIMIT_TRIES and switch_to(tool, tool_input)
+                if other:                                          # still rate limited: the other tool
+                    self.log("tool switched", investor=inv["name"], tool=tool.endpoint,
+                             to=other[0].endpoint, why=str(limit))
+                    return self.call(inv, other[0], other[1], source)
                 self.log("call not made", investor=inv["name"], tool=tool.endpoint, why=str(limit))
                 return None
             except NoCall as why:
-                busy = isinstance(why, Refused) and why.status >= 500     # a 4xx never switches
+                # Tried again or switched only on a 503, or on a 5xx that carries Monid's own
+                # error code. A 4xx never is. (A 502 or 504 is no refusal: sent, no run id.)
+                busy = isinstance(why, Refused) and (why.status == 503 or (why.status >= 500 and bool(why.code)))
                 if busy and tries < REFUSED_TRIES and self.client.now() + 5 * (tries + 1) < self.client.bell:
                     tries += 1                                     # refused while busy: try again
                     self.sleep(5 * tries)
                     continue
                 other = busy and switch_to(tool, tool_input)
-                if other:                                          # still a 5xx: the other tool
+                if other:                                          # still refused: the other tool
                     self.log("tool switched", investor=inv["name"], tool=tool.endpoint,
                              to=other[0].endpoint, why=str(why))
                     return self.call(inv, other[0], other[1], source)
@@ -300,20 +309,26 @@ class Engine:
                                            entry["title"] if entry and tool != PAGE else "")
                          if tool != PAGE else []}
 
-    def facts(self, hit, entry):
+    def facts(self, hit, entry, whatever=False):
         """(what the outreach template for this source type needs, None), or (None, why) when
-        the reply does not give it. Nothing is filled in from elsewhere."""
+        the reply does not give it. Nothing is filled in from elsewhere. With `whatever`
+        (step 8b) a missing field is left empty and the row is never dropped for it."""
+        if hit["field"] == "recommendation":
+            return {"type": "recommendation", "tie": "recommendation"}, None
         if hit["field"] in ("subject", "award"):
-            if not entry:
+            if not entry and not whatever:
                 return None, "a %s tie with no profile entry for the outreach template" % hit["field"]
-            return {"type": "entry", "entry_kind": entry["kind"], "title": entry["title"],
+            known = entry or {"kind": "", "title": ""}
+            return {"type": "entry", "entry_kind": known["kind"], "title": known["title"],
                     "tie": hit["field"]}, None
         kind = SOURCE_TYPE[hit["field"]]
         if kind == "company":
-            if not hit["company"]:
+            if not hit["company"] and not whatever:
                 return None, "the reply gives no company for the outreach template"
             return {"type": "company", "tie": hit["field"], "role": ROLE[hit["field"]],
                     "company": hit["company"]}, None
+        if entry and entry["kind"] != kind and whatever:
+            entry = None
         if entry and entry["kind"] != kind:
             return None, "a %s list that is not for a %s entry: no title for the template" % (
                 hit["field"], kind)
@@ -375,7 +390,7 @@ class Engine:
                  "entry": entry["title"] if entry else "", "reply_text": self.store.text(key),
                  "reply_file": self.store.path(key)} for i, (key, entry) in enumerate(texts, 1)]
         verdicts = self.tasks.ask(step, agents.NAME_REVIEW, items + full, agents.review_verdict,
-                                  self.agents)
+                                  self.agents, missing=agents.no_review)
         for item, p in zip(items, to_review):
             verdict = verdicts[item["id"]]
             if verdict["verdict"] == "delete":
@@ -487,7 +502,8 @@ class Engine:
     def searches_for(self, inv, step):
         """An agent writes what to search for the investor. Searches are never in quotes."""
         item = {"id": "i1", "investor": inv["name"], "firm": inv["firm"], "linkedin": inv["linkedin"]}
-        verdicts = self.tasks.ask(step, agents.SEARCHES, [item], agents.searches_verdict)
+        verdicts = self.tasks.ask(step, agents.SEARCHES, [item], agents.searches_verdict,
+                                  missing=agents.no_searches)
         bare = [no_quotes(q) for q in verdicts["i1"]["searches"]]
         return [q for q in bare if q]
 
@@ -517,10 +533,14 @@ class Engine:
 
     def deep_search(self):
         """After step 8, before the final checks: up to 20 agents read every saved reply of
-        this run, each with the investors it was asked for and their current warm paths, for
-        missed people and for LinkedIn links. A missed person joins its investor, approved by
-        default, unless the investor has that name already. A link, for a row that has none,
-        goes through the same-person check of step 6. Returns all the people."""
+        this run (its file, not its text, is in the batch), each with the investors it was
+        asked for and their current warm paths, for missed people and for LinkedIn links. A
+        missed person goes through facts() with whatever fields the verdict carries and joins
+        its investor, approved by default, unless the investor has that name already. Then
+        the code always looks for the link of every such person: the same-person check of
+        step 6 on a link the agents quoted, steps 5 and 6 when they quoted none. A link the
+        agents quoted for an older row that has none goes through the same check. These are
+        calls under the normal budget and bell. Returns all the people."""
         good = {inv["name"]: inv for inv in self.investors if not inv["error"]}
         items, keys = [], {}
         for key in sorted(self.asked_for):
@@ -528,7 +548,7 @@ class Engine:
             if not asked:
                 continue
             item = {"id": "d%d" % (len(items) + 1), "kind": "deep", "file": self.store.path(key),
-                    "reply_text": self.store.text(key),
+                    "key": "deep %s for %s" % (key, "; ".join(inv["name"] for inv in asked)),
                     "investors": [{"investor": inv["name"], "investor_linkedin": inv["linkedin"],
                                    "firm": inv["firm"],
                                    "entry": (self.entry_of.get((key, inv["name"])) or {}).get("title", ""),
@@ -536,8 +556,8 @@ class Engine:
                                                   for p in inv["people"]]} for inv in asked]}
             keys[item["id"]] = key
             items.append(item)
-        verdicts = self.tasks.ask(agents.DEEP_STEP, agents.DEEP_SEARCH, items,
-                                  agents.deep_search_verdict, agents.AGENTS, refused_agents=set())
+        verdicts = self.tasks.ask(agents.DEEP_STEP, agents.DEEP_SEARCH, items, agents.deep_search_verdict,
+                                  agents.AGENTS, refused_agents=set(), missing=agents.no_finding)
         missed = {name: [] for name in good}
         candidates = {}                          # (investor, name) -> [(link, reply key)]
         for item in items:
@@ -545,8 +565,13 @@ class Engine:
             for said in verdict["missed"]:
                 inv = good[said["investor"]]
                 p = self.person(inv, " ".join(said["name"].split()), key, said["quote"])
-                p.update(type=said["tie"], tie=said["tie"], quote=said["quote"],
-                         tie_quote=said["quote"], source_part="raw_search")
+                hit = {"field": said["tie"], "company": " ".join(said.get("company", "").split()), "size": 0}
+                facts, _ = self.facts(hit, self.entry_of.get((key, inv["name"])), whatever=True)
+                p.update(facts, domain="", quote=said["quote"], tie_quote=said["quote"],
+                         source_part="raw_search")
+                for fact in agents.AUTHORING:    # whatever the verdict carries; nothing is dropped
+                    if p["type"] in ("paper", "patent") and said.get(fact, "").strip():
+                        p[fact] = " ".join(said[fact].split())
                 missed[inv["name"]].append(p)
             for said in verdict["missed"] + verdict["links"]:
                 if said.get("link"):
@@ -562,6 +587,9 @@ class Engine:
                 if names.norm(p["name"]) in was_dropped:
                     p["note"] = "previously dropped: " + was_dropped[names.norm(p["name"])]
             self.approve_by_default(inv, new)
+            unquoted = [p for p in new if (name, names.norm(p["name"])) not in candidates]
+            if unquoted:                         # no link quoted: steps 5 and 6
+                jobs.append(lambda inv=inv, unquoted=unquoted: self.find_links(inv, unquoted, "searched"))
             for p in inv["people"]:
                 found = candidates.get((name, names.norm(p["name"])))
                 if found and not p["link"]:
@@ -570,9 +598,9 @@ class Engine:
         return self.people()
 
     def deep_link(self, inv, p, found):
-        """One link the agents read for a row without a link: the existing same-person check
-        decides. Two different links, a link that is not the same person's or one that could
-        not be checked do not count: they go to the A-Z check as candidates."""
+        """One link the agents quoted for a row without a link: the existing same-person check
+        decides. A namesake's link is dropped for good. Two different links, or a link that
+        could not be checked, do not count: they go to the A-Z check as candidates."""
         distinct = sorted({link.lower(): link for link, _ in found}.values())
         p["candidate_links"] = distinct
         p["link_sources"] = sorted({key for _, key in found})
@@ -586,12 +614,15 @@ class Engine:
         same = self.right_person(inv, p, distinct[0], evidence)
         if same:
             self.linked(inv, p, distinct[0], "step 8b", p["link_sources"])
-        else:
-            p["link_note"] = ("step 8b found a link but it could not be checked, so it does not count"
-                              if same is None else "step 8b found a link of a namesake, so it does not count")
+        elif same is None:
+            p["link_note"] = "step 8b found a link but it could not be checked, so it does not count"
+        else:                                    # a namesake: no candidate for the A-Z check either
+            p["candidate_links"], p["link_sources"] = [], []
+            p["link_note"] = "step 8b found a link of a namesake, so it does not count"
 
 
-REFUSED_TRIES = 3        # a call refused with HTTP 5xx is sent again up to 3 times
+REFUSED_TRIES = 3        # a call refused with a 503 or Monid's own 5xx code is sent again up to 3 times
+RATE_LIMIT_TRIES = 3     # a rate-limited call waits and is sent again up to 3 times
 
 
 def switch_to(tool, tool_input):
