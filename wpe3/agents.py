@@ -12,7 +12,8 @@ from .people import slug_of, strings_in
 
 AGENTS = 20              # a step's items are split over up to 20 agents, one batch each
 LOOK_EVERY = 5           # seconds between looks for the verdict files
-STALL_SECONDS = 600      # a batch whose verdict file has not appeared or grown for 10 minutes is stalled
+STALL_SECONDS = 1200     # a batch whose verdict file has not appeared or grown for 20 minutes is stalled
+AS_YOU_GO = "Write your verdict file after each item, not only at the end."     # in every task text
 REPLACEMENTS = 3         # a stalled batch is issued again for a fresh agent up to 3 times
 
 NAME_REVIEW = (
@@ -387,7 +388,9 @@ class AgentTasks:
         self.on_written = on_written or (lambda step, folder: None)
 
     def write(self, step, instructions, items, agents=AGENTS):
-        """Write the step's batch files; return the batches to wait for."""
+        """Write the step's batch files; return the batches to wait for. Every task text
+        ends with AS_YOU_GO, so a working agent's verdict file grows and is not taken as stalled."""
+        instructions = instructions + " " + AS_YOU_GO
         folder = os.path.join(self.folder, step)
         count = min(agents, len(items))
         if count:
@@ -432,9 +435,9 @@ class AgentTasks:
                 left = [item for item in batch["items"] if item["id"] not in by_id]
                 if not left:
                     continue
-                if wrong and (batch["paths"][-1], wrong) not in told:
-                    told.add((batch["paths"][-1], wrong))
-                    self.say("%s: %s. Waiting for it to be corrected." % (batch["paths"][-1], wrong))
+                if wrong and batch["paths"][-1] not in told:      # once: the file grows item by item
+                    told.add(batch["paths"][-1])
+                    self.say("%s: %s. Waiting for the rest." % (batch["paths"][-1], wrong))
                 if not self.stalled(batch):
                     still.append(batch)
                 elif batch["replaced"] < REPLACEMENTS:

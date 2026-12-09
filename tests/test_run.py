@@ -1190,7 +1190,7 @@ class Run(unittest.TestCase):
         self.assertEqual({(e["step"], e["replacement"]) for e in replaced}, {("step9_az_check", 1)})
         self.assertTrue(all(os.path.isfile(e["task"]) and e["task"].endswith("_r1.json") for e in replaced))
         self.assertEqual(len([line for line in self.said if line.startswith("agent stalled, replaced")]), len(replaced))
-        self.assertEqual(self.clock[0], 605)                 # 10 minutes with no verdict file, then one look
+        self.assertEqual(self.clock[0], 1205)                # 20 minutes with no verdict file, then one look
 
     def test_rows_no_a_z_agent_checked_go_to_extras_flagged_not_checked_never_to_dropped(self):
         path = self.run_engine(FakeMonid(routes()), agents=self.silent("step9_az_check"), bell=10 ** 6, **self.timed())
@@ -1208,7 +1208,7 @@ class Run(unittest.TestCase):
         events = [e["event"] for e in self.log() if e["event"].startswith("agent")]
         self.assertEqual((events.count("agent stalled, replaced"), events.count("agent verdict missing: not checked")),
                          (3 * 4, 4))                         # 4 batches, each replaced 3 times
-        self.assertEqual(self.clock[0], 4 * 600)             # 40 minutes: no wait is endless
+        self.assertEqual(self.clock[0], 4 * 1200)            # 80 minutes: no wait is endless
 
     def test_rows_a_final_check_never_checked_are_kept_and_go_to_extras_flagged(self):
         path = self.run_engine(FakeMonid(routes()), agents=self.silent("step9_check1"), bell=10 ** 6, **self.timed())
@@ -1232,8 +1232,15 @@ class Run(unittest.TestCase):
         self.assertEqual(set(self.dropped(path)), {"Paul Kudlow", "Omega Funds"})
 
     def test_names_no_agent_reviewed_are_kept_as_found_and_go_to_extras_flagged(self):
-        path = self.run_engine(FakeMonid(routes()), agents=self.silent("step4_names"), bell=10 ** 6, **self.timed())
+        fake = FakeMonid(routes())
+        path = self.run_engine(fake, agents=self.silent("step4_names"), bell=10 ** 6, **self.timed())
         self.assertEqual({r["person"] for r in self.table(path, "Warm paths")}, {"Alan Turing", "Marc Chodorow"})
+        skipped = {e["name"] for e in self.log() if e["event"] == "step 6 skipped: the name is not checked"}
+        self.assertEqual(skipped, {"Jane Doe", "Omega Funds", "Paul Kudlow", "RS McIntyre", "Roger S. McIntyre"})
+        paid = json.dumps([i for e, i in fake.sent if e in (HARVEST, SALES_NAV, APOLLO)
+                           and "currentCompanies" not in i.get("body", {})])     # the investor's own profile aside
+        for word in ("Omega", "Kudlow", "McIntyre", "Doe"):         # no paid step 6 lookup for an unreviewed name
+            self.assertNotIn(word, paid)
         self.assertEqual(self.flags_of(path), dict.fromkeys(
             ("Jane Doe", "Omega Funds", "Paul Kudlow", "RS McIntyre", "Roger S. McIntyre"), "not checked: step4_names_1"))
         self.assertEqual(self.dropped(path), {})
@@ -1393,6 +1400,44 @@ class Run(unittest.TestCase):
         quiet = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
         self.assertEqual(subprocess.call(["sh", self.SCRIPT] + values[:4], env=env, **quiet), 2)   # a value is missing
         self.assertEqual(subprocess.call(["sh", self.SCRIPT] + values, env=dict(env, MONID_API_KEY=""), **quiet), 2)
+
+    def test_the_start_file_makes_relative_paths_absolute_before_it_makes_the_folder_or_the_lock(self):
+        import subprocess
+        import time
+        here, bin_folder = tempfile.mkdtemp(), tempfile.mkdtemp()
+        got = os.path.join(here, "got.txt")
+        with open(os.path.join(bin_folder, "python"), "w") as f:
+            f.write('#!/bin/sh\nprintf "%%s\\n" "$@" > "%s"\n' % got)
+        os.chmod(os.path.join(bin_folder, "python"), 0o755)
+        env = dict(os.environ, PATH=bin_folder + os.pathsep + os.environ["PATH"], MONID_API_KEY="k")
+        values = ["investors.json", "5", "2026-12-08T16:00:00+00:00", "runs/out 1", "calls"]
+        self.assertEqual(subprocess.call(["sh", self.SCRIPT] + values, env=env, cwd=here), 0)
+        for _ in range(100):
+            if os.path.exists(got) and os.path.getsize(got):
+                break
+            time.sleep(0.05)
+        out = os.path.join(here, "runs", "out 1")
+        with open(got) as f:
+            self.assertEqual(f.read().split("\n")[:-1], [
+                "-m", "wpe3", "supervise", "--investors", os.path.join(here, "investors.json"), "--budget", "5",
+                "--bell", values[2], "--out", out, "--calls", os.path.join(here, "calls")])
+        self.assertEqual(sorted(os.listdir(out)), ["supervise.lock", "supervise.log"])     # in the caller's folder
+        self.assertFalse(os.path.exists(os.path.join(os.path.dirname(self.SCRIPT), "runs")))
+
+    def test_the_run_list_is_read_once_at_the_start_and_a_wrong_shape_switches_the_lookup_off(self):
+        fake = FakeMonid(routes(), unanswered=[DDG])
+        fake.shape_wrong = 'no "items" list'
+        self.run_engine(fake)
+        self.assertEqual((fake.shape_reads, fake.looked_up), (1, []))
+        self.assertTrue(any(line.startswith("WARNING: Monid's run list is not as expected (no \"items\" list)")
+                            for line in self.said))
+        self.assertEqual([e["why"] for e in self.log() if e["event"] == "run list lookup switched off for this run"],
+                         ['no "items" list'])
+        self.assertEqual(len(self.entry_ddg(fake)), 1)       # sent once, not sent again
+        self.out, self.calls = tempfile.mkdtemp(), tempfile.mkdtemp()
+        unsigned = FakeMonid(routes())
+        self.run_engine(unsigned, ask=answers())             # not signed: nothing is read
+        self.assertEqual(getattr(unsigned, "shape_reads", 0), 0)
 
     def test_there_is_no_batch_time_limit_on_the_command_line(self):
         arguments = ["run", "--investors", self.investors, "--budget", "5", "--bell", "2026-12-08T16:00:00+00:00",

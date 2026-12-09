@@ -19,8 +19,18 @@ if [ -z "$MONID_API_KEY" ]; then
     echo "MONID_API_KEY is not set." >&2
     exit 2
 fi
-mkdir -p "$4" || exit 1
+# every path is made absolute first: the engine starts in this file's folder, not in the caller's
+absolute() {
+    case "$1" in
+        /*) printf '%s\n' "$1" ;;
+        *) printf '%s\n' "$PWD/$1" ;;
+    esac
+}
+INVESTORS=$(absolute "$1")
+OUT=$(absolute "$4")
+CALLS=$(absolute "$5")
+mkdir -p "$OUT" || exit 1
 cd "$(dirname "$0")" || exit 1
 # flock -n: a second start for the same --out folder ends at once while the first one runs
-nohup flock -n "$4/supervise.lock" python -m wpe3 supervise --investors "$1" --budget "$2" --bell "$3" \
-    --out "$4" --calls "$5" >> "$4/supervise.log" 2>&1 < /dev/null &
+nohup flock -n "$OUT/supervise.lock" python -m wpe3 supervise --investors "$INVESTORS" --budget "$2" \
+    --bell "$3" --out "$OUT" --calls "$CALLS" >> "$OUT/supervise.log" 2>&1 < /dev/null &

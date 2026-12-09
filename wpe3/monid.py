@@ -7,8 +7,10 @@ import re
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections import namedtuple
+from datetime import datetime
 
 
 API = "https://api.monid.ai"
@@ -20,6 +22,7 @@ API = "https://api.monid.ai"
 RUN_LIST_PATH = "/v1/runs"
 RUN_LIST_PAGE = 100
 RUN_LIST_PAGES = 1000    # more pages than this: the lookup fails, so the call is not sent again
+PAGE_CACHE = 60          # seconds a page of the run list that was read is used again
 LOOKUP_WAIT = 30         # seconds between a send with no run id and its lookup in the run list
 BELL_GRACE = 120         # seconds after the bell that calls already out are still polled
 OVERSPEND_OK = 5.0       # going over the budget is fine if the overspend is $5 or less
@@ -63,7 +66,11 @@ class Monid:
     def __init__(self, request=None, sleep=time.sleep):
         self.request, self.sleep = request or _request, sleep
         self.past_bell = lambda: False        # the client sets it: polling stops after the bell
+        self.bell_rung = lambda: False        # the client sets it: no next page after the bell
+        self.now = time.time                  # the client sets it: the run's clock
         self.inputs = {}                      # run id -> the input in its record (never changes)
+        self.pages = {}                       # path -> (when it was read, the page)
+        self.lookup = threading.Lock()        # one run-list lookup at a time
 
     def send(self, provider, endpoint, tool_input, on_run=lambda run_id: None):
         """Send one call and return its final reply. `on_run` gets the run's id as soon as
@@ -78,40 +85,90 @@ class Monid:
         """Ask Monid for a run's record (its final reply, with what it charged)."""
         return self._final({"runId": run_id})
 
-    def find_run(self, provider, endpoint, tool_input):
-        """Look a call up in Monid's run list: the id of a run with the same provider,
-        endpoint and exact input (a COMPLETED one first, then the newest), or None when the
-        list has none. None is said only after every page was read and the record of every
-        run of this provider and endpoint was compared, all with no error; anything else
-        raises: a page or a record that cannot be read, or one not in the known form."""
-        runs, cursor, seen = [], None, set()
-        while True:
-            page = self.request("GET", "%s?limit=%d%s" % (RUN_LIST_PATH, RUN_LIST_PAGE,
-                                                        "&cursor=" + cursor if cursor else ""))
+    def page(self, cursor=None, since=None):
+        """One page of the run list. A page read less than PAGE_CACHE seconds ago is used
+        again, but only when it was read LOOKUP_WAIT seconds or more after `since`: an older
+        read could lack the run that is looked for."""
+        path = "%s?limit=%d" % (RUN_LIST_PATH, RUN_LIST_PAGE)
+        if cursor:                            # encoded once, whether Monid gave it encoded or not
+            path += "&cursor=" + urllib.parse.quote(urllib.parse.unquote(cursor), safe="")
+        read_at, page = self.pages.get(path, (None, None))
+        fresh = read_at is not None and 0 <= self.now() - read_at < PAGE_CACHE
+        if not fresh or (since is not None and read_at < since + LOOKUP_WAIT):
+            page = self.request("GET", path)
             if not isinstance(page, dict) or not isinstance(page.get("items"), list):
                 raise LookupError("a page of Monid's run list has no \"items\" list")
-            for run in page["items"]:
-                if not isinstance(run, dict) or not isinstance(run.get("runId"), str) or not run["runId"]:
-                    raise LookupError("an item of Monid's run list has no \"runId\"")
-                if run.get("provider") == provider and run.get("endpoint") == endpoint:
-                    runs.append(run)
-            cursor = page.get("cursor")
-            if not cursor:
-                break                         # the last page: every page was read
-            if not isinstance(cursor, str) or cursor in seen or len(seen) >= RUN_LIST_PAGES:
-                raise LookupError("Monid's run list does not end")
-            seen.add(cursor)
-        runs.sort(key=lambda run: str(run.get("createdAt") or ""), reverse=True)
-        runs.sort(key=lambda run: run.get("status") != "COMPLETED")
-        for run in runs:
-            if run["runId"] not in self.inputs:
-                record = self.request("GET", "/v1/runs/" + run["runId"])
-                if not isinstance(record, dict) or not isinstance(record.get("input"), dict):
-                    raise LookupError("the record of run %s states no input" % run["runId"])
-                self.inputs[run["runId"]] = record["input"]
-            if given(self.inputs[run["runId"]]) == given(tool_input):
-                return run["runId"]
+            self.pages = {k: v for k, v in self.pages.items() if 0 <= self.now() - v[0] < PAGE_CACHE}
+            self.pages[path] = (self.now(), page)
+        return page
+
+    def run_list_shape(self):
+        """One free read of the run list: what is not as the lookup expects, or None."""
+        page = self.request("GET", "%s?limit=%d" % (RUN_LIST_PATH, RUN_LIST_PAGE))
+        if not isinstance(page, dict) or not isinstance(page.get("items"), list):
+            return "no \"items\" list"
+        if "cursor" in page and page["cursor"] is not None and not isinstance(page["cursor"], str):
+            return "\"cursor\" is not text"
+        for run in page["items"]:
+            if not isinstance(run, dict):
+                return "an item is not a run"
+            for field in ("runId", "provider", "endpoint", "createdAt"):
+                if not isinstance(run.get(field), str) or not run[field]:
+                    return "an item has no \"%s\"" % field
+            if created_at(run) is None:
+                return "\"createdAt\" %r is not a time" % run["createdAt"]
         return None
+
+    def find_run(self, provider, endpoint, tool_input, since=None):
+        """Look a call up in Monid's run list: the id of a run with the same provider and
+        endpoint, created at or after `since` (when the call went out), whose record has the
+        same input (a COMPLETED one first, then the newest); None when there is none. None
+        is said only after every page back to `since` was read and every such run's record
+        was compared, all with no error; anything else raises: a page or a record that cannot
+        be read or is not in the known form, or the bell between two pages. One lookup runs
+        at a time.
+
+        The list is in the order of the run ids, newest first, and a run's "createdAt" is
+        never before its id was made (the Meridius run's saved pages). So once the last run
+        of a page was created before `since`, no later page holds a run made after it, and
+        the paging stops there; only while the ids read so far really are in that order."""
+        with self.lookup:
+            runs, cursor, seen, ordered, last_id = [], None, set(), True, None
+            while True:
+                page = self.page(cursor, since)
+                for run in page["items"]:
+                    if not isinstance(run, dict) or not isinstance(run.get("runId"), str) or not run["runId"]:
+                        raise LookupError("an item of Monid's run list has no \"runId\"")
+                    ordered = ordered and (last_id is None or run["runId"] < last_id)
+                    last_id = run["runId"]
+                    if run.get("provider") != provider or run.get("endpoint") != endpoint:
+                        continue
+                    if created_at(run) is None:
+                        raise LookupError("run %s of Monid's run list states no \"createdAt\"" % run["runId"])
+                    if since is None or created_at(run) >= since:
+                        runs.append(run)
+                cursor = page.get("cursor")
+                if not cursor:
+                    break                     # the last page
+                oldest = created_at(page["items"][-1]) if page["items"] else None
+                if since is not None and ordered and oldest is not None and oldest < since:
+                    break                     # every later page is older than the call
+                if not isinstance(cursor, str) or cursor in seen or len(seen) >= RUN_LIST_PAGES:
+                    raise LookupError("Monid's run list does not end")
+                seen.add(cursor)
+                if self.bell_rung():
+                    raise LookupError("the bell rang between two pages of Monid's run list")
+            runs.sort(key=created_at, reverse=True)
+            runs.sort(key=lambda run: run.get("status") != "COMPLETED")
+            for run in runs:
+                if run["runId"] not in self.inputs:
+                    record = self.request("GET", "/v1/runs/" + run["runId"])
+                    if not isinstance(record, dict) or not isinstance(record.get("input"), dict):
+                        raise LookupError("the record of run %s states no input" % run["runId"])
+                    self.inputs[run["runId"]] = record["input"]
+                if given(self.inputs[run["runId"]]) == given(tool_input):
+                    return run["runId"]
+            return None
 
     def _final(self, reply):
         """Poll until the run is final. Monid is asked at least once; after that the polling
@@ -132,9 +189,26 @@ class Monid:
         return reply
 
 
+def created_at(run):
+    """A listed run's "createdAt" in seconds; None when it is not a time with its zone."""
+    try:
+        when = datetime.fromisoformat(str(run.get("createdAt")).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return when.timestamp() if when.tzinfo else None
+
+
+def normal(value):
+    """An input in one form: keys sorted, None values dropped, at every depth."""
+    if isinstance(value, dict):
+        return {k: normal(value[k]) for k in sorted(value) if value[k] is not None}
+    return [normal(v) for v in value] if isinstance(value, list) else value
+
+
 def given(tool_input):
-    """A call's input without its empty parts, as Monid may list it with them filled in."""
-    return {k: v for k, v in tool_input.items() if v not in ({}, None)}
+    """A call's input to compare: normal(), and without its empty top-level parts, as Monid
+    may list it with them filled in."""
+    return json.dumps({k: v for k, v in normal(tool_input).items() if v != {}}, sort_keys=True)
 
 
 def _request(method, path, payload=None):
@@ -283,9 +357,15 @@ class Store:
         return bool(self.marker(key).get("resent"))
 
     def sent_at(self, key):
-        """When the call last went out; None when the marker does not say."""
+        """When the call last went out: what the marker says, else when the marker file was
+        written (a marker of before the time was noted); None when there is no marker."""
         when = self.marker(key).get("sentAt")
-        return when if isinstance(when, (int, float)) else None
+        if isinstance(when, (int, float)):
+            return when
+        try:
+            return os.path.getmtime(self.path(key, "sent"))
+        except OSError:
+            return None
 
     def sent_before(self, key):
         return os.path.exists(self.path(key, "sent"))
@@ -419,8 +499,11 @@ class Client:
         self.bell, self.monid, self.now, self.sleep = bell, monid, now, sleep
         self.log = log or (lambda event, **facts: None)
         self.resent = 0              # calls sent again: no charge, or not in Monid's run list
-        self.again = set()           # keys sent again once after the run list had no such run
+        self.again = set()           # keys sent again once: never a second time
+        self.lookup_off = None       # why the run-list lookup is off for this run, if it is
         monid.past_bell = lambda: now() >= bell + BELL_GRACE     # calls already out: 120 s more
+        monid.bell_rung = lambda: now() >= bell
+        monid.now = now
         self.in_flight = {}          # key -> Event, for a call that is out right now
         self.lock = threading.Lock()
 
@@ -510,8 +593,10 @@ class Client:
         """A call that went out and has no saved reply. Nobody is asked (user, 9 Dec). With no
         run id the call is looked up in Monid's run list (listed_run). With a run id, Monid is
         asked for the run's record: a COMPLETED record is the reply; a record that is not
-        COMPLETED and shows a charge of 0 means the call is sent again (None). With a charge,
-        or with no record before the bell, the call is not sent again: NoCall."""
+        COMPLETED and shows a charge of 0 means the call is sent again (None), once: this and
+        the re-send after the run list had no such run share one mark, kept with the marker,
+        so a call is never sent again more than once. With a charge, or with no record
+        before the bell, the call is not sent again: NoCall."""
         run_id = self.store.open_run(key) or self.listed_run(key, tool, tool_input)
         if run_id is None:
             return None                           # not in Monid's run list: sent again once
@@ -526,24 +611,50 @@ class Client:
                          % (run_id, record.get("status"), charge_of(record)))
             why.charge = charge_of(record)
             raise why
+        if key in self.again or self.store.resent_before(key):
+            raise NoCall("sent again once already, and Monid's record of run %s says %s with no "
+                         "charge: not sent again" % (run_id, record.get("status")))
+        if self.now() >= self.bell:
+            raise NoCall("bell: no call is sent again after the bell")
         with self.lock:
+            self.again.add(key)
             self.resent += 1
         self.log("sent again: Monid's record shows no charge", tool=tool_id(tool), run=run_id,
                  status=record.get("status"))
         return None
 
+    def check_run_list(self, say=lambda line: None):
+        """At the start of a run: one free read of Monid's run list. When it cannot be read
+        or is not in the form the lookup knows, the lookup is off for this run (so a call
+        with no run id is not sent again), said and logged."""
+        try:
+            wrong = self.monid.run_list_shape()
+        except Exception as error:
+            wrong = "%s: %s" % (type(error).__name__, error)
+        if wrong:
+            self.lookup_off = wrong
+            self.log("run list lookup switched off for this run", why=wrong)
+            say("WARNING: Monid's run list is not as expected (%s). The run-list lookup is off for "
+                "this run: a call that went out with no run id is not sent again." % wrong)
+        return wrong
+
     def listed_run(self, key, tool, tool_input):
         """A call with a sent marker and no run id is looked up in Monid's run list (user,
-        9 Dec), LOOKUP_WAIT seconds after it went out, so that Monid has listed it. A matching
-        run: its id, kept with the marker. No match, after every page was read with no error:
-        the call is sent again once (None), never a second time, and never after the bell.
-        The lookup fails: the call is not sent again."""
+        9 Dec), LOOKUP_WAIT seconds after it went out, so that Monid has listed it. Only a
+        run created at or after the moment the call went out can match. A matching run: its
+        id, kept with the marker. No match, after every page back to that moment was read
+        with no error: the call is sent again once (None), never a second time, and never
+        after the bell. The lookup fails, or is off for this run: the call is not sent again."""
         sent_at = self.store.sent_at(key)
         wait = LOOKUP_WAIT if sent_at is None else sent_at + LOOKUP_WAIT - self.now()
-        if wait > 0:
+        if wait > 0 and not self.lookup_off:
             self.sleep(min(wait, LOOKUP_WAIT))
         try:
-            run_id = self.monid.find_run(tool.provider, tool.endpoint, tool_input)
+            if self.lookup_off:
+                raise LookupError("the lookup is off for this run: " + self.lookup_off)
+            if sent_at is None:
+                raise LookupError("nothing says when the call went out")
+            run_id = self.monid.find_run(tool.provider, tool.endpoint, tool_input, sent_at)
         except Exception as error:
             self.log("run list lookup failed: not sent again", tool=tool_id(tool),
                      why="%s: %s" % (type(error).__name__, error))

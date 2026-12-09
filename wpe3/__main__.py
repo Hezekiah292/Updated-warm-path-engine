@@ -187,6 +187,7 @@ def run(investors_file, budget, bell, out, calls, ask=ask_on_terminal, monid=Non
 
     spend = Budget(budget, sum(c for c in lines_of(spent_file) if isinstance(c, (int, float))), charged)
     client = Client(store, spend, Stops(log, CONTINUE_BY_DEFAULT), bell, monid or Monid(), now, log, sleep)
+    client.check_run_list(say)                   # one free read: is Monid's run list as the lookup expects
     tasks = AgentTasks(out, say, sleep, agents_hook, now, log)     # the bell does not end agent work
     code = {"at start": signature["code"], "asked about": None}
     code_lock = threading.Lock()                 # every investor looks between its own steps

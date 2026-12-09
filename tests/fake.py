@@ -47,8 +47,13 @@ class FakeMonid:
         return {"runId": run_id, "status": "COMPLETED", "output": output,
                 "billing": {"reportedCost": {"value": micro, "unit": "MICRO_DOLLAR"}}}
 
-    def find_run(self, provider, endpoint, tool_input):
+    def run_list_shape(self):
+        self.shape_reads = getattr(self, "shape_reads", 0) + 1
+        return getattr(self, "shape_wrong", None)
+
+    def find_run(self, provider, endpoint, tool_input, since=None):
         self.looked_up.append((endpoint, tool_input))
+        self.since = since
         if self.list_fails:
             raise OSError("the run list did not answer")
         text = json.dumps(tool_input)

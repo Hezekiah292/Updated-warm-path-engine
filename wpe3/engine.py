@@ -449,7 +449,11 @@ class Engine:
             link, key = (None, None) if p["link"] else self.index.one_link_with_reply(p["name"])
             if link:
                 self.linked(inv, p, link, "step 5", [key])
-        at_once([lambda p=p: self.paid_link(inv, p) for p in found if not p["link"]])
+        for p in found:                                   # a name no agent reviewed: no paid lookup
+            if not p["link"] and p.get("not_checked"):
+                self.log("step 6 skipped: the name is not checked", investor=inv["name"], name=p["name"])
+        at_once([lambda p=p: self.paid_link(inv, p) for p in found
+                 if not p["link"] and not p.get("not_checked")])
 
     def paid_link(self, inv, p):
         """Step 6: harvestapi by name -> Apollo (domain known) -> Sales Navigator last.

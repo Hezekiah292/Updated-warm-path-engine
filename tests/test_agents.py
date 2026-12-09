@@ -28,7 +28,8 @@ class AgentTaskFiles(unittest.TestCase):
         self.assertEqual(len(files), 3)
         with open(os.path.join(folder, files[0])) as f:
             batch = json.load(f)
-        self.assertEqual((batch["step"], batch["instructions"], batch["items"]), ("step4_names", "do it", items(3)[:1]))
+        self.assertEqual((batch["step"], batch["items"]), ("step4_names", items(3)[:1]))
+        self.assertEqual(batch["instructions"], "do it Write your verdict file after each item, not only at the end.")
 
     def test_a_step_is_split_over_at_most_20_agents_and_every_item_is_in_one_batch(self):
         waiting = self.tasks().write("step4_names", "do it", items(45))
@@ -143,14 +144,14 @@ class AgentTaskFiles(unittest.TestCase):
         return sorted(n for n in os.listdir(self.folder(step)) if not n.endswith(".verdict.json"))
 
     def test_the_timing_of_the_stall_watch(self):
-        self.assertEqual((agents.STALL_SECONDS, agents.REPLACEMENTS), (600, 3))
+        self.assertEqual((agents.STALL_SECONDS, agents.REPLACEMENTS), (1200, 3))
 
     def test_the_wait_for_agents_has_no_bell_and_no_batch_time_limit(self):
         import inspect
         wanted = set(inspect.signature(agents.AgentTasks.__init__).parameters)
         self.assertEqual(wanted, {"self", "out", "say", "sleep", "on_written", "now", "log"})
 
-    def test_a_batch_with_no_verdict_file_for_10_minutes_is_issued_again_for_a_fresh_agent(self):
+    def test_a_batch_with_no_verdict_file_for_20_minutes_is_issued_again_for_a_fresh_agent(self):
         launched = []
 
         def hook(step, folder):                              # whoever starts the agents is told again
@@ -160,13 +161,13 @@ class AgentTaskFiles(unittest.TestCase):
         tasks = self.timed(hook)
         verdicts = tasks.ask("step4_names", "do it", items(2), agents.name_verdict, agents=1, missing=agents.no_review)
         self.assertEqual({k: v["verdict"] for k, v in verdicts.items()}, {"n1": "keep", "n2": "keep"})
-        self.assertEqual(self.clock[0], 605)                 # replaced at 10 minutes, read at the next look
+        self.assertEqual(self.clock[0], 1205)                # replaced at 20 minutes, read at the next look
         first, new = launched[1]
         self.assertEqual((launched[0], new), ([first], first[:-len(".json")] + "_r1.json"))
         with open(os.path.join(self.folder(), new)) as f:
             task = json.load(f)
         self.assertEqual((task["step"], task["instructions"], task["items"], task["replaces"], task["replacement"]),
-                         ("step4_names", "do it", items(2), first, 1))
+                         ("step4_names", "do it " + agents.AS_YOU_GO, items(2), first, 1))
         self.assertEqual([(e["event"], e["step"], e["replacement"], e["task"]) for e in self.logged],
                          [("agent stalled, replaced", "step4_names", 1, os.path.join(self.folder(), new))])
         self.assertTrue(any(line.startswith("agent stalled, replaced") and new in line for line in self.said))
@@ -197,24 +198,24 @@ class AgentTaskFiles(unittest.TestCase):
         path, text = waiting[0]["paths"][0], [""]
         sleep = tasks.sleep
 
-        def growing(seconds):                                # the agent writes on, a little every 5 minutes
+        def growing(seconds):                                # the agent writes on, a little every 15 minutes
             sleep(seconds)
-            if self.clock[0] % 300 == 0 and self.clock[0] <= 3000:
+            if self.clock[0] % 900 == 0 and self.clock[0] <= 6300:
                 text[0] += " "
-                done = self.clock[0] == 3000
+                done = self.clock[0] == 6300
                 with open(path, "w") as f:
                     f.write(json.dumps({"verdicts": [{"id": "n1", "verdict": "keep", "name": "Name 1",
                                                       "quote": "by Jane Doe"}]}) if done else "{" + text[0])
         tasks.sleep = growing
         self.assertEqual(tasks.verdicts(waiting, agents.name_verdict, missing=agents.no_review)["n1"]["verdict"], "keep")
-        self.assertEqual((self.clock[0], self.logged), (3000, []))       # 50 minutes, and never replaced
+        self.assertEqual((self.clock[0], self.logged), (6300, []))       # 105 minutes, and never replaced
 
     def test_after_3_replacements_the_items_are_not_checked_and_no_wait_is_endless(self):
         tasks = self.timed()
         verdicts = tasks.ask("step9_check1", "do it", items(2), agents.check_verdict, agents=1, missing=agents.no_check)
         self.assertEqual(verdicts, {"n1": {"id": "n1", "verdict": "keep", "not_checked": True},
                                     "n2": {"id": "n2", "verdict": "keep", "not_checked": True}})
-        self.assertEqual(self.clock[0], 4 * 600)             # the first agent and 3 fresh ones, 10 minutes each
+        self.assertEqual(self.clock[0], 4 * 1200)            # the first agent and 3 fresh ones, 20 minutes each
         self.assertEqual([e["event"] for e in self.logged],
                          ["agent stalled, replaced"] * 3 + ["agent verdict missing: not checked"] * 2)
         self.assertEqual([e.get("replacement") for e in self.logged[:3]], [1, 2, 3])
@@ -230,7 +231,7 @@ class AgentTaskFiles(unittest.TestCase):
                         f.write('{"verdicts": []}')
         tasks = self.timed(wrong)
         verdicts = tasks.ask("step7_searches", "do it", items(1), agents.searches_verdict, missing=agents.no_searches)
-        self.assertEqual((verdicts["n1"]["searches"], self.clock[0]), ([], 2415))    # each new wrong file: one look
+        self.assertEqual((verdicts["n1"]["searches"], self.clock[0]), ([], 4815))    # each new wrong file: one look
         self.assertEqual(self.logged[-1]["why"], "no verdict for item n1 after 3 replacements of a stalled agent")
 
     def test_a_replaced_agents_late_verdict_file_still_counts(self):
@@ -240,12 +241,12 @@ class AgentTaskFiles(unittest.TestCase):
 
         def late(seconds):
             sleep(seconds)
-            if self.clock[0] == 900:                         # the first agent, replaced at 600, answers after all
+            if self.clock[0] == 1500:                        # the first agent, replaced at 1200, answers after all
                 with open(waiting[0]["paths"][0], "w") as f:
                     json.dump({"verdicts": [{"id": "n1", "verdict": "keep", "name": "Name 1", "quote": "by Jane Doe"}]}, f)
         tasks.sleep = late
         self.assertEqual(tasks.verdicts(waiting, agents.name_verdict, missing=agents.no_review)["n1"]["name"], "Name 1")
-        self.assertEqual(self.clock[0], 900)
+        self.assertEqual(self.clock[0], 1500)
 
     def test_what_a_step_does_with_an_item_no_agent_checked(self):
         self.assertEqual(agents.NOT_CHECKED, "not checked")
@@ -280,7 +281,7 @@ class AgentTaskFiles(unittest.TestCase):
         self.assertEqual([i["name_as_found"] for i in second.items["step4_names"]], ["New Name"])   # only it is asked
         self.assertEqual({k: v["name"] for k, v in verdicts.items()},
                          {"n1": "New Name", "n2": "Name 1", "n3": "Name 2", "n4": "Name 3"})
-        self.assertEqual(self.batches(), [["Name 1", "Name 2", "Name 3"], ["New Name"]])
+        self.assertEqual(sorted(self.batches()), [["Name 1", "Name 2", "Name 3"], ["New Name"]])
         self.assertEqual(len(os.listdir(os.path.join(self.out, "agent_verdicts", "step4_names"))), 4)
 
     def test_a_changed_item_is_asked_again(self):
