@@ -37,4 +37,5 @@ class Refusals(unittest.TestCase):
         self.assertEqual(engine.switch_to(engine.DUCKDUCKGO, {"queryParams": {"q": "a b"}}),
                          (engine.GOOGLE, {"body": {"query": "a b"}}))
         self.assertEqual(engine.switch_to(engine.AI_MODE, {"queryParams": {"q": "x"}})[0], engine.AI_OVERVIEW)
-        self.assertIsNone(engine.switch_to(engine.PAGE, {"body": {"url": "u"}}))
+        self.assertEqual(engine.switch_to(engine.PAGE, {"body": {"url": "u"}})[0], engine.PAGE_2)
+        self.assertIsNone(engine.switch_to(engine.PAGE_2, {"body": {"url": "u"}}))

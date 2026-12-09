@@ -18,6 +18,7 @@ SALES_NAVIGATOR = Tool("anyapi", "/linkedin.search_leads", 0.06)
 PERSON_PROFILE = Tool("everyinfra", "/linkedin/person_profile", 0.000778)
 YOUTUBE = Tool("litescrape", "/youtube/search", 0.00015)
 PAGE = Tool("litescrape", "/web/fetch", 0.00015)
+PAGE_2 = Tool("dataforseo", "/onpage/content-parsing", 0.00015)   # page reads when PAGE is refused
 INDUSTRY_SITES = ["pubmed.ncbi.nlm.nih.gov", "pmc.ncbi.nlm.nih.gov", "patents.google.com",
                   "clinicaltrials.gov", "biospace.com", "fiercebiotech.com", "endpoints.news",
                   "statnews.com", "podcasts.apple.com", "open.spotify.com", "excedr.com",
@@ -474,11 +475,13 @@ REFUSED_TRIES = 3        # a call refused with HTTP 5xx is sent again up to 3 ti
 
 def switch_to(tool, tool_input):
     """The other tool for the same search when Monid keeps refusing one: DuckDuckGo -> Google,
-    AI Mode -> AI Overview. None for the rest."""
+    AI Mode -> AI Overview, a page read -> DataForSEO's page read. None for the rest."""
     if tool == DUCKDUCKGO:
         return GOOGLE, {"body": {"query": tool_input["queryParams"]["q"]}}
     if tool == AI_MODE:
         return AI_OVERVIEW, {"body": {"prompt": tool_input["queryParams"]["q"][:400]}}
+    if tool == PAGE:
+        return PAGE_2, {"body": {"url": tool_input["body"]["url"], "markdown_view": True}}
     return None
 
 
