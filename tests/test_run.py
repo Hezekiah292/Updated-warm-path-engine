@@ -2,6 +2,7 @@
 import json
 import os
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -13,6 +14,7 @@ from wpe3 import engine as engine_module
 from wpe3.monid import Tool
 
 PAUL = {"name": "Paul Kudlow", "firm": "TrendMD", "linkedin": "https://www.linkedin.com/in/paulkudlow"}
+BOB = {"name": "Bob Stone", "firm": "Stone Bio", "linkedin": "https://www.linkedin.com/in/bobstone"}
 PROFILE, HARVEST = "/linkedin.profile", "/harvestapi/linkedin-profile-search-by-name"
 GOOGLE, OVERVIEW, AI_MODE, DDG = "/serp/google", "/google.ai_overview_preview", "/google/ai-mode", "/duckduckgo/search"
 APOLLO, SALES_NAV, PERSON = "/people/match", "/linkedin.search_leads", "/linkedin/person_profile"
@@ -60,6 +62,26 @@ def routes():
             "snippet": "Paul Kudlow co-founded TrendMD with Alan Turing in 2014.",
             "link": "https://www.linkedin.com/in/alan-turing-99"}]}),
     ]
+
+
+class SlowPaul(FakeMonid):
+    """Paul's own profile call does not return until it is released (or 5 seconds pass)."""
+
+    def __init__(self, routes):
+        super().__init__(routes)
+        self.release, self.returned = threading.Event(), []
+
+    def send(self, provider, endpoint, tool_input, on_run=lambda run_id: None):
+        reply = super().send(provider, endpoint, tool_input, on_run)
+        if endpoint == PROFILE and "paulkudlow" in json.dumps(tool_input):
+            self.release.wait(5)
+            self.returned.append(1)
+        return reply
+
+
+def two_investors():
+    return routes() + [(PROFILE, "bobstone", anyapi_profile("Bob", "Stone")),
+                       (HARVEST, '"firstName": "Bob"', full_profile(("Ann Lee",), (), "bobstone"))]
 
 
 class Run(unittest.TestCase):
@@ -190,7 +212,41 @@ class Run(unittest.TestCase):
         self.assertIsNone(self.run_engine(FakeMonid(routes()), ask=answers(**dict(YES, **{"final file": "no"}))))
         self.assertFalse(os.path.exists(os.path.join(self.out, "warm_paths.xlsx")))
 
-    # ---- A: recommendations --------------------------------------------------------------
+    # ---- every investor on its own -------------------------------------------------------
+
+    def test_a_slow_investor_does_not_hold_another_back(self):
+        self.write([PAUL, BOB])
+        fake, early = SlowPaul(two_investors()), []
+
+        def ask(question):
+            if "Names to approve for Bob Stone" in question:
+                early.append(not fake.returned)              # asked while Paul's profile call is still out
+                fake.release.set()
+            return answers(**YES)(question)
+        path = self.run_engine(fake, ask=ask)
+        self.assertEqual(early, [True])                      # Bob's step 4, before Paul's step 2 is done
+        self.assertEqual({r[2] for r in self.sheet(path) if r[0] == "Bob Stone"}, {"Ann Lee"})
+        self.assertEqual(len([r for r in self.sheet(path) if r[0] == "Paul Kudlow"]), 4)
+
+    def test_each_investor_has_its_own_agent_folders_and_its_own_approval_questions(self):
+        self.write([PAUL, BOB])
+        self.run_engine(FakeMonid(two_investors()))
+        self.assertEqual(sorted(os.listdir(os.path.join(self.out, "agent_tasks")))[:6], [
+            "step4_names_1", "step7_searches_1", "step7_searches_2", "step8_names_1", "step8_names_2", "step9_check1"])
+        self.assertEqual({i["investor"] for i in self.agents.items["step4_names_1"] + self.agents.items["step8_names_1"]},
+                         {"Paul Kudlow"})
+        self.assertEqual({i["investor"] for i in self.agents.items["step8_names_2"]}, {"Bob Stone"})
+        self.assertEqual(self.agents.items["step7_searches_2"],
+                         [{"id": "i1", "investor": "Bob Stone", "firm": "Stone Bio", "linkedin": BOB["linkedin"]}])
+        asked = [q for q in self.ask.asked if "stopped" not in q]
+        approvals = [n for n, q in enumerate(asked) if "Names to approve" in q]
+        self.assertEqual(len(approvals), 3)                  # Paul's steps 4 and 8, Bob's step 4
+        for n in approvals:                                  # one investor's names, then their exclusions
+            investor = asked[n].splitlines()[0][len("Names to approve for "):-1]
+            self.assertIn(investor, ("Paul Kudlow", "Bob Stone"))
+            self.assertTrue(all(", for %s (" % investor in line for line in asked[n].splitlines()[1:-1]))
+            self.assertIn("Wealth and fame", asked[n + 1])
+
 
     def test_a_recommendations_own_link_is_kept_as_is_with_no_review_and_never_paid_for(self):
         profile = full_profile(recommenders=("Marc Chodorow", "Hing W."), papers=())
@@ -201,7 +257,7 @@ class Run(unittest.TestCase):
                                 "Hing W.": "https://www.linkedin.com/in/hing-w.-1"})
         self.assertFalse(any(e in (HARVEST, SALES_NAV, PERSON) and ("Marc" in json.dumps(i) or "Hing" in json.dumps(i))
                              for e, i in fake.sent))
-        self.assertNotIn("step4_names", self.agents.items)               # nothing for the agents to review
+        self.assertNotIn("step4_names_1", self.agents.items)               # nothing for the agents to review
         self.assertNotIn("FLAGGED", self.asked("Names to approve")[0])
 
     def test_a_recommendation_with_no_link_goes_to_the_name_review(self):
@@ -209,19 +265,20 @@ class Run(unittest.TestCase):
         del profile[0]["receivedRecommendations"][0]["givenByLink"]
         fake = FakeMonid([(PROFILE, "paulkudlow", anyapi_profile()), (HARVEST, '"firstName": "Paul"', profile)])
         self.run_engine(fake)
-        self.assertEqual([i["name_as_found"] for i in self.agents.items["step4_names"]], ["Marc Chodorow"])
+        self.assertEqual([i["name_as_found"] for i in self.agents.items["step4_names_1"]], ["Marc Chodorow"])
 
     # ---- B: the agents' name review, then the user ---------------------------------------
 
     def test_names_go_to_the_agents_with_their_reply_text_before_the_user_sees_them(self):
         self.run_engine(FakeMonid(routes()))
-        items = {i["name_as_found"]: i for i in self.agents.items["step4_names"] if i["kind"] == "name"}
+        items = {i["name_as_found"]: i for i in self.agents.items["step4_names_1"] if i["kind"] == "name"}
         self.assertEqual(set(items), {"Paul Kudlow", "RS McIntyre", "Roger S. McIntyre", "Jane Doe", "Omega Funds"})
         self.assertIn("University of Toronto", items["Jane Doe"]["reply_text"])
         self.assertTrue(os.path.exists(items["Jane Doe"]["reply_file"]))
         self.assertEqual((items["Jane Doe"]["investor"], items["Jane Doe"]["source_type"]), ("Paul Kudlow", "paper"))
-        self.assertTrue(os.path.isdir(os.path.join(self.out, "agent_tasks", "step4_names")))
+        self.assertTrue(os.path.isdir(os.path.join(self.out, "agent_tasks", "step4_names_1")))
         first = self.asked("Names to approve")[0]
+        self.assertTrue(first.startswith("Names to approve for Paul Kudlow:\n"))
         self.assertIn("Roger S. McIntyre, for Paul Kudlow (paper)", first)
         self.assertEqual(first.count("McIntyre"), 1)                     # expanded, and listed once
         for junk in ("Omega Funds", "RS McIntyre", ". Paul Kudlow,"):
@@ -374,11 +431,11 @@ class Run(unittest.TestCase):
     def test_step_7_an_agent_writes_the_searches_and_the_four_tools_run_them(self):
         fake = FakeMonid(routes())
         self.run_engine(fake)
-        self.assertEqual(self.agents.items["step7_searches"],
+        self.assertEqual(self.agents.items["step7_searches_1"],
                          [{"id": "i1", "investor": "Paul Kudlow", "firm": "TrendMD", "linkedin": PAUL["linkedin"]}])
         self.assertEqual(sorted(e for e, _ in self.other_source_calls(fake)),
                          sorted([GOOGLE, OVERVIEW, AI_MODE, DDG] * 2 + [YOUTUBE]))
-        self.assertIn("step8_names", self.agents.items)      # their names are reviewed by agents too
+        self.assertIn("step8_names_1", self.agents.items)      # their names are reviewed by agents too
 
     def test_step_7_also_runs_youtube_and_the_industry_site_searches(self):
         fake = FakeMonid(routes())
@@ -412,13 +469,13 @@ class Run(unittest.TestCase):
     def test_the_full_text_of_every_step_3_and_step_7_reply_goes_to_the_name_review_agents(self):
         fake = FakeMonid(self.page_routes())
         self.run_engine(fake)
-        step4 = [i for i in self.agents.items["step4_names"] if i["kind"] == "reply"]
+        step4 = [i for i in self.agents.items["step4_names_1"] if i["kind"] == "reply"]
         self.assertEqual(len(step4), 4)                      # the entry's four searches
         google = next(i for i in step4 if "Jane Doe" in i["reply_text"])
         self.assertEqual((google["investor"], google["entry"]), ("Paul Kudlow", "Paper X"))
         with open(google["reply_file"]) as f:
             self.assertEqual(json.loads(google["reply_text"]), json.load(f)["reply"]["output"])
-        step8 = [i for i in self.agents.items["step8_names"] if i["kind"] == "reply"]
+        step8 = [i for i in self.agents.items["step8_names_1"] if i["kind"] == "reply"]
         self.assertEqual(len(step8), 8 + 45 + 1 + 2)         # the agent's, industry, YouTube, the two page reads
         self.assertTrue(any("Grace Hopper" in i["reply_text"] for i in step8))
 
@@ -449,7 +506,7 @@ class Run(unittest.TestCase):
             "snippet": "The Lancet, 2020. Jane Doe, University of Toronto, corresponding author"}]})
         facts = {"title": "Paper X: the full title", "journal": "The Lancet", "year": "2020", "part": "corresponding author"}
         self.run_engine(FakeMonid(deep), agents=FakeAgents(REVIEW, SEARCHES, authoring={"Jane Doe": facts}))
-        item = next(i for i in self.agents.items["step4_names"] if i.get("name_as_found") == "Jane Doe")
+        item = next(i for i in self.agents.items["step4_names_1"] if i.get("name_as_found") == "Jane Doe")
         self.assertEqual((item["source_type"], item["title"]), ("paper", "Paper X"))
         path = os.path.join(self.out, "warm_paths.xlsx")
         self.assertEqual({r[2]: r for r in self.sheet(path)}["Jane Doe"][5:], [
@@ -504,7 +561,7 @@ class Run(unittest.TestCase):
                               (HARVEST, '"firstName": "Paul"', full_profile(recommenders, papers=()))])
             self.run_engine(fake)
             self.assertEqual(len(self.other_source_calls(fake)), expected, count)
-            self.assertEqual("step7_searches" in self.agents.items, count == 9)
+            self.assertEqual("step7_searches_1" in self.agents.items, count == 9)
 
     def test_a_list_the_template_cannot_use_is_on_the_dropped_sheet(self):
         other = routes()
@@ -615,6 +672,22 @@ class Run(unittest.TestCase):
         self.assertIn("Spent $%.2f of" % (sum(1 for e, i in fake.sent[before[0]:] if e == GOOGLE) * 0.5),
                       asks[0].asked[-1])                                           # the spend counts from $0
         self.assertEqual(len(self.sheet(done.exception.code)), 4)
+
+    def test_the_code_change_question_shows_the_other_investors_calls_in_flight(self):
+        self.write([PAUL, BOB])
+        fake, looks = SlowPaul(two_investors()), []
+
+        def ask(question):
+            if "code changed" in question:
+                fake.release.set()
+            return self.ask_all(question)
+        self.ask_all = answers(**dict({"code changed": "later"}, **YES))
+        self.run_engine(fake, ask=ask, restart=lambda: self.fail("restarted"),
+                        fingerprint=lambda: "changed code" if looks.append(1) or len(looks) > 1 else "code at start")
+        asked = [q for q in self.ask_all.asked if "code changed" in q]
+        self.assertEqual(len(asked), 1)                      # asked once, whoever looks
+        self.assertIn("Not lost: the 1 calls in flight (after the restart Monid is asked for each one's reply by "
+                      "its run id", asked[0])                # Paul's profile call, out while Bob is between steps
 
     def test_any_other_answer_keeps_the_code_frozen_and_is_asked_once(self):
         restarts = []

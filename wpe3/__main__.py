@@ -91,25 +91,30 @@ def run(investors_file, budget, bell, out, calls, ask=ask_on_terminal, monid=Non
     client = Client(store, spend, Stops(ask), bell, monid or Monid(), now, log, sleep)
     tasks = AgentTasks(out, say, sleep, agents_hook)
     code = {"at start": fingerprint(), "asked about": None}
+    code_lock = threading.Lock()                 # every investor looks between its own steps
 
     def between_steps():
         """The code is frozen during a run. A change is applied only after the user types
         "Approve", once shown exactly which data would be lost; otherwise it applies next run.
         An approved change restarts the whole run: the budget is signed again, the spend
         counts from $0 and the saved replies are reused."""
-        current = fingerprint()
-        if current in (code["at start"], code["asked about"]):
-            return
-        code["asked about"] = current
+        with code_lock:
+            current = fingerprint()
+            if current in (code["at start"], code["asked about"]):
+                return
+            code["asked about"] = current
+        out = len(client.in_flight)              # the other investors' calls that are out now
         answer = ask(
             "The engine code changed during this run. Applying it now restarts the whole run on "
             "the new code: the budget is signed again, the spend counts from $0 and the saved "
             "replies are reused. Lost: the budget signature and this run's spend count ($%.2f "
             "spent), the name approvals and wealth and fame exclusions "
             "given so far (%d names approved, asked again), and the call-type stop counts. Not "
-            "lost: no call is in flight, and every saved reply and agent verdict file is kept "
+            "lost: %s, and every saved reply and agent verdict file is kept "
             "and reused. Type Approve to apply it now; anything else applies it next run."
-            % (spend.spent, engine.approved))
+            % (spend.spent, engine.approved, "the %d calls in flight (after the restart Monid is "
+               "asked for each one's reply by its run id; one with no run id yet asks you for "
+               "Resend)" % out if out else "no call is in flight"))
         if answer.strip() == "Approve":
             restart()
 

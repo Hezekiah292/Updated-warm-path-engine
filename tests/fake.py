@@ -77,7 +77,7 @@ class FakeAgents:
                 json.dump({"verdicts": verdicts}, f)
 
     def verdict(self, step, item):
-        if step == "step7_searches":
+        if step.startswith("step7_searches"):
             return {"searches": self.searches.get(item["investor"], [])}
         if step == "step9_deep_check":
             return dict(zip(("verdict", "quote"), self.deep.get(item["name"], ("DROP_ROW", item["investor"]))))

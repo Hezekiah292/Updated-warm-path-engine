@@ -1,6 +1,6 @@
-"""Steps 2-8. Within a step all calls go out at once and nothing waits for another investor.
-The run pauses only where the spec says: for the agents' name review and searches, and for
-the user's approval."""
+"""Steps 2-8. Every investor goes through the steps on its own, all investors at once, and all
+its calls go out at once: nothing waits for another investor. An investor pauses only where the
+spec says: for the agents' name review and searches, and for the user's approval."""
 import threading
 import time
 
@@ -70,26 +70,30 @@ class Engine:
         self.approved = 0                        # names the user has approved so far
         self.indexed = set()                     # the replies step 5 has read
         self.lock = threading.Lock()
+        self.asking = threading.Lock()           # one investor's approval questions at a time
 
     def run(self, rows):
-        """Steps 2-8; returns all the approved people."""
+        """Steps 2-8, every investor at once; returns all the approved people."""
         investors = [dict(row, seen=set(), linked=0, people=[]) for row in rows]
-        found = at_once([lambda inv=inv: self.profile_people(inv) for inv in investors])  # 2, 3
-        self.between_steps()
-        self.review(investors, found, "step4_names")                                      # 4
-        self.between_steps()
-        at_once([lambda inv=inv: self.find_links(inv, inv["people"]) for inv in investors])   # 5, 6
-        self.between_steps()
-        few = [inv for inv in investors if len(inv["people"]) <= FEW_WARM_PATHS]
-        searches = self.searches_for(few)
-        found = at_once([lambda inv=inv: self.other_sources(inv, searches[inv["name"]])
-                         for inv in few])                                                 # 7
-        self.between_steps()
-        new = self.review(few, found, "step8_names")                                      # 8
-        self.between_steps()
-        at_once([lambda inv=inv, more=more: self.find_links(inv, more)
-                 for inv, more in zip(few, new)])
+        at_once([lambda n=n, inv=inv: self.steps(inv, n) for n, inv in enumerate(investors, 1)])
         return [p for inv in investors for p in inv["people"]]
+
+    def steps(self, inv, n):
+        """Steps 2-8 for one investor, the n-th: each step starts as soon as this investor's
+        own step before it is done. Its agent tasks have their own folders, named with n."""
+        found = self.profile_people(inv)                                          # 2, 3
+        self.between_steps()
+        self.review(inv, found, "step4_names_%d" % n)                             # 4
+        self.between_steps()
+        self.find_links(inv, inv["people"])                                       # 5, 6
+        self.between_steps()
+        if len(inv["people"]) > FEW_WARM_PATHS:
+            return
+        found = self.other_sources(inv, self.searches_for(inv, "step7_searches_%d" % n))   # 7
+        self.between_steps()
+        new = self.review(inv, found, "step8_names_%d" % n)                       # 8
+        self.between_steps()
+        self.find_links(inv, new)
 
     # ---- calls ---------------------------------------------------------------------------
 
@@ -269,36 +273,34 @@ class Engine:
 
     # ---- steps 4 and 8: the agents' name review, then the user's approval ----------------
 
-    def review(self, investors, found, step):
-        """Agents review the names code read and pull more names from the full replies; the
-        user approves; the approved people join their investor. Returns the newly approved
-        people, per investor."""
-        groups = [merge(f["people"], inv["people"]) for inv, f in zip(investors, found)]
-        pulled = self.agent_review(investors, groups, [f["replies"] for f in found], step)
-        groups = [merge([p for p in group if not p.get("deleted")] + more, inv["people"])
-                  for inv, group, more in zip(investors, groups, pulled)]
-        approved = self.user_approval([p for group in groups for p in group])
-        new = [[p for p in group if id(p) in approved] for group in groups]
-        for inv, group in zip(investors, new):
-            inv["people"] += group
-            self.approved += len(group)
+    def review(self, inv, found, step):
+        """Agents review the names code read for one investor and pull more names from the
+        full replies; the user approves; the approved people join the investor. Returns the
+        newly approved people."""
+        group = merge(found["people"], inv["people"])
+        pulled = self.agent_review(inv, group, found["replies"], step)
+        group = merge([p for p in group if not p.get("deleted")] + pulled, inv["people"])
+        approved = self.user_approval(inv, group)
+        new = [p for p in group if id(p) in approved]
+        inv["people"] += new
+        with self.lock:
+            self.approved += len(new)
         return new
 
-    def agent_review(self, investors, groups, replies, step):
+    def agent_review(self, inv, group, replies, step):
         """A recommendation with its own link is kept as is; every other name code read goes
         to the agents, and so does the full text of every reply of steps 3 and 7. Returns the
-        people the agents pulled from the replies themselves, per investor."""
-        to_review = [p for group in groups for p in group if p["link_from"] != "recommendation"]
+        people the agents pulled from the replies themselves."""
+        to_review = [p for p in group if p["link_from"] != "recommendation"]
         items = [{"id": "n%d" % i, "kind": "name", "investor": p["investor"],
                   "investor_linkedin": p["investor_linkedin"], "name_as_found": p["found_as"],
                   "source_type": p["type"], "title": p.get("title", ""), "reply_text": p["around"],
                   "reply_file": self.store.path(p["sources"][0])} for i, p in enumerate(to_review, 1)]
-        texts = [(n, key, entry) for n, listed in enumerate(replies)
-                 for key, entry in dict(reversed(listed)).items()]
-        full = [{"id": "f%d" % i, "kind": "reply", "investor": investors[n]["name"],
-                 "investor_linkedin": investors[n]["linkedin"],
+        texts = list(dict(reversed(replies)).items())
+        full = [{"id": "f%d" % i, "kind": "reply", "investor": inv["name"],
+                 "investor_linkedin": inv["linkedin"],
                  "entry": entry["title"] if entry else "", "reply_text": self.store.text(key),
-                 "reply_file": self.store.path(key)} for i, (n, key, entry) in enumerate(texts, 1)]
+                 "reply_file": self.store.path(key)} for i, (key, entry) in enumerate(texts, 1)]
         verdicts = self.tasks.ask(step, agents.NAME_REVIEW, items + full, agents.review_verdict)
         for item, p in zip(items, to_review):
             verdict = verdicts[item["id"]]
@@ -309,10 +311,10 @@ class Engine:
                 p.update(name=" ".join(verdict["name"].split()), tie_quote=verdict["quote"])
                 if not self.authoring(p, verdict):
                     p["deleted"] = True
-        pulled = [[] for _ in investors]
-        for item, (n, key, entry) in zip(full, texts):
+        pulled = []
+        for item, (key, entry) in zip(full, texts):
             for said in verdicts[item["id"]]["names"]:
-                p = self.person(investors[n], " ".join(said["name"].split()), key, said["quote"])
+                p = self.person(inv, " ".join(said["name"].split()), key, said["quote"])
                 hit = {"field": said["tie"], "company": said.get("company", "").strip(), "size": 0}
                 facts, why_not = self.facts(hit, entry)
                 if not facts:
@@ -320,7 +322,7 @@ class Engine:
                     continue
                 p.update(facts, domain="", tie_quote=said["quote"], quote=said["quote"])
                 if self.authoring(p, said):
-                    pulled[n].append(p)
+                    pulled.append(p)
         return pulled
 
     def authoring(self, p, verdict):
@@ -337,21 +339,23 @@ class Engine:
                       % ("author" if p["type"] == "paper" else "inventor"))
         return bool(p["title"])
 
-    def user_approval(self, listed):
-        """The user approves or deletes, and names the wealth and fame exclusions. Returns the
-        ids of the approved people."""
+    def user_approval(self, inv, listed):
+        """The user approves or deletes one investor's names, and names the wealth and fame
+        exclusions among them: the two questions of one investor are asked together, never
+        mixed with another investor's. Returns the ids of the approved people."""
         if not listed:
             return set()
-        lines = ["Names to approve:"]
+        lines = ["Names to approve for %s:" % inv["name"]]
         lines += ["%3d. %s, for %s (%s)" % (i, p["name"], p["investor"], p["type"])
                   for i, p in enumerate(listed, 1)]
-        deleted = self.numbers("\n".join(
-            lines + ['Answer "approve", or "delete" and the numbers to delete (delete 2,5):']),
-            "approve", "delete", len(listed))
-        excluded = None if deleted is None else self.numbers(
-            "Wealth and fame exclusions (e.g. Sergey Brin, Paul Allen): which of these names do "
-            'you exclude? Answer "none", or "exclude" and the numbers (exclude 3,8):',
-            "none", "exclude", len(listed))
+        with self.asking:
+            deleted = self.numbers("\n".join(
+                lines + ['Answer "approve", or "delete" and the numbers to delete (delete 2,5):']),
+                "approve", "delete", len(listed))
+            excluded = None if deleted is None else self.numbers(
+                "Wealth and fame exclusions (e.g. Sergey Brin, Paul Allen): which of these names do "
+                'you exclude? Answer "none", or "exclude" and the numbers (exclude 3,8):',
+                "none", "exclude", len(listed))
         approved = set()
         for i, p in enumerate(listed, 1):
             if deleted is None or excluded is None:
@@ -437,16 +441,12 @@ class Engine:
 
     # ---- step 7: other sources -----------------------------------------------------------
 
-    def searches_for(self, investors):
-        """An agent writes what to search for each investor. Searches are never in quotes."""
-        items = [{"id": "i%d" % i, "investor": inv["name"], "firm": inv["firm"],
-                  "linkedin": inv["linkedin"]} for i, inv in enumerate(investors, 1)]
-        verdicts = self.tasks.ask("step7_searches", agents.SEARCHES, items, agents.searches_verdict)
-        searches = {}
-        for item in items:
-            bare = [no_quotes(q) for q in verdicts[item["id"]]["searches"]]
-            searches[item["investor"]] = [q for q in bare if q]
-        return searches
+    def searches_for(self, inv, step):
+        """An agent writes what to search for the investor. Searches are never in quotes."""
+        item = {"id": "i1", "investor": inv["name"], "firm": inv["firm"], "linkedin": inv["linkedin"]}
+        verdicts = self.tasks.ask(step, agents.SEARCHES, [item], agents.searches_verdict)
+        bare = [no_quotes(q) for q in verdicts["i1"]["searches"]]
+        return [q for q in bare if q]
 
     def other_sources(self, inv, searches):
         """Step 7: the agent's searches on Google, AI Overview, AI Mode and DuckDuckGo, a
