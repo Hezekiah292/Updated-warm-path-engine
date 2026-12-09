@@ -498,6 +498,9 @@ class Stops:
 
 # ---- the client --------------------------------------------------------------------------
 
+MAX_OUT = 600    # at most 600 calls out at once; the next goes out when a reply comes back (user, 9 Dec)
+
+
 class Client:
     def __init__(self, store, budget, stops, bell, monid, now=time.time, log=None, sleep=time.sleep):
         self.store, self.budget, self.stops = store, budget, stops
@@ -513,6 +516,7 @@ class Client:
         monid.now = now
         self.in_flight = {}          # key -> Event, for a call that is out right now
         self.lock = threading.Lock()
+        self.slots = threading.BoundedSemaphore(MAX_OUT)
 
     def call(self, tool, tool_input):
         """Return the reply for this exact call. A saved reply is reused free; a call with the
@@ -563,10 +567,11 @@ class Client:
             while True:
                 if self.now() >= self.bell:       # the bell rang while this call waited
                     raise NoCall("bell: no new calls")
+                self.take_slot()
                 resent, sent_at = key in self.again, self.now()
                 self.store.mark_sent(key, resent=resent, sent_at=sent_at)
                 try:
-                    reply = self.monid.send(
+                    reply = self.send_in_slot(
                         tool.provider, tool.endpoint, tool_input,
                         on_run=lambda run_id: self.store.mark_sent(key, run_id, resent, sent_at))
                 except (RateLimited, Refused):
@@ -595,6 +600,19 @@ class Client:
             raise NoCall("Monid's reply says %s: not saved" % reply.get("status"))
         self.store.save(key, tool, tool_input, reply)
         return Reply(key, reply.get("output"), True)
+
+    def take_slot(self):
+        """Wait until fewer than MAX_OUT calls are out; the bell ends the wait."""
+        while not self.slots.acquire(timeout=1):
+            if self.now() >= self.bell:
+                raise NoCall("bell: no new calls")
+
+    def send_in_slot(self, provider, endpoint, tool_input, on_run):
+        """Send with a slot already taken; the slot frees when the reply (or error) comes back."""
+        try:
+            return self.monid.send(provider, endpoint, tool_input, on_run=on_run)
+        finally:
+            self.slots.release()
 
     def earlier_run(self, key, tool, tool_input):
         """A call that went out and has no saved reply. Nobody is asked (user, 9 Dec). With no
