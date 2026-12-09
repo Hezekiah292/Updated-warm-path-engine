@@ -199,6 +199,13 @@ class Step11FinalFile(unittest.TestCase):
         self.assertTrue(output.same_person(passed("Jane Doe", link), passed("J. D. Example", link + "/")))   # the same slug
         self.assertFalse(output.same_person(passed("Jane Doe", link), passed("Ann Lee", "https://www.linkedin.com/in/al")))
 
+    def test_a_row_marked_not_checked_goes_to_extras_even_with_a_link_and_is_never_a_duplicate(self):
+        twin = dict(passed("Jane Doe"), not_checked=["step9_check1"])
+        warm, extras, duplicates = output.route([passed("Jane Doe"), twin, dict(twin)])
+        self.assertEqual(([p["name"] for p in warm], [p["name"] for p in extras], duplicates),
+                         (["Jane Doe"], ["Jane Doe", "Jane Doe"], []))
+        self.assertTrue(output.flags(extras[0]).startswith("not checked: step9_check1"))
+
     def test_of_duplicates_the_row_with_a_link_then_the_stronger_then_the_one_with_more_files_is_kept(self):
         kept = lambda rows: [(p["name"], p["az"]["strength"]) for part in output.route(rows)[:2] for p in part]
         gone = lambda rows: [(p["name"], p["removed"]) for p in output.route(rows)[2]]
@@ -322,7 +329,7 @@ class FinalAZCheck(unittest.TestCase):
         tasks = self.tasks(None)
         self.assertEqual(tasks.agent_ids("step8b_deep_search"), {"agent-7"})
         waiting = tasks.write("step9_az_check", "do it", [{"id": "z1"}])
-        path, valid = waiting[0][0], lambda v, item: True
+        path, valid = waiting[0]["paths"][0], lambda v, item: True
         for data, wrong in (({"verdicts": [{"id": "z1"}]}, 'no "agent_id"'),
                             ({"agent_id": " ", "verdicts": [{"id": "z1"}]}, 'no "agent_id"'),
                             ({"agent_id": "agent-7", "verdicts": [{"id": "z1"}]},

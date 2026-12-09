@@ -1137,61 +1137,117 @@ class Run(unittest.TestCase):
         self.assertTrue(any("is not complete" in line for line in self.said))
         self.assertEqual([r["person"] for r in self.table(path, "Extras")], ["Roger S. McIntyre"])
 
-    # ---- no wait for agents without a limit ----------------------------------------------
+    # ---- agents: the bell does not end their work; a stalled one is replaced --------------
 
     def timed(self):
         """A clock every pause moves on, for a run whose agents do not answer."""
-        clock = [0]
+        clock = self.clock = [0]
 
         def sleep(seconds):
             self.slept.append(seconds)
             clock[0] += seconds
-            if len(self.slept) > 2000:
+            if len(self.slept) > 20000:
                 raise AssertionError("the engine waits and nothing changes")
         return {"now": lambda: clock[0], "sleep": sleep}
 
     def silent(self, *steps):
         """Agents that never answer the given steps."""
         agents = FakeAgents(REVIEW, SEARCHES)
-        self.agents_used = agents
         return lambda step, folder: None if step.startswith(steps) else agents(step, folder)
 
-    def test_rows_no_a_z_agent_checked_in_time_go_to_dropped_as_not_checked_and_the_file_is_written(self):
-        path = self.run_engine(FakeMonid(routes()), agents=self.silent("step9_az_check"), bell=10 ** 6,
-                               batch_minutes=1, **self.timed())
-        self.assertEqual(self.sheet(path), [])
-        dropped = self.dropped(path)
-        for name in ("Marc Chodorow", "Jane Doe", "Alan Turing", "Roger S. McIntyre"):
-            self.assertEqual(dropped[name], "not checked: no valid agent verdict in time")
-        missing = [e for e in self.log() if e["event"] == "agent verdict missing: the item is dropped"]
-        self.assertEqual({(e["step"], e["why"]) for e in missing},
-                         {("step9_az_check", "no verdict file at the batch time limit")})
-        self.assertEqual(self.slept.count(5), 12)            # one minute for the batches, not the day to the bell
+    def flags_of(self, path, sheet="Extras"):
+        return {r["person"]: r["flags"] for r in self.table(path, sheet)}
 
-    def test_a_deep_search_nobody_answers_in_time_finds_nothing_and_the_run_moves_on(self):
-        path = self.run_engine(FakeMonid(routes()), agents=self.silent("step8b"), bell=10 ** 6, batch_minutes=1,
-                               **self.timed())
-        self.assertEqual(len(self.sheet(path)), 4)
-        self.assertTrue(all(e["step"] == "step8b_deep_search" for e in self.log()
-                            if e["event"] == "agent verdict missing: the item is dropped"))
+    def test_agents_finish_after_the_bell_no_verdict_is_defaulted_because_the_bell_rang(self):
+        agents = FakeAgents(REVIEW, SEARCHES)
+        timed = self.timed()
+        late = lambda step, folder: None if step.startswith("step9") and self.clock[0] < 500 else agents(step, folder)
+        tick = timed["sleep"]
 
-    def test_every_other_step_moves_on_too_when_its_agents_do_not_answer_in_time(self):
-        for steps, rows in ((("step4_names",), {"Marc Chodorow", "Alan Turing"}),      # its names are not kept
-                            (("step7_searches",), {"Marc Chodorow", "Jane Doe", "Roger S. McIntyre"}),
-                            (("step9_check1",), set()), (("step9_check1", "step9_deep_check"), set()),
-                            (("step9_deep_check",), {"Marc Chodorow", "Jane Doe", "Alan Turing", "Roger S. McIntyre"})):
+        def sleep(seconds):                                  # the step 9 agents answer 400 s after the bell
+            tick(seconds)
+            if self.clock[0] >= 500:
+                for step in ("step9_check1", "step9_check2", "step9_az_check"):
+                    folder = os.path.join(self.out, "agent_tasks", step)
+                    if os.path.isdir(folder):
+                        agents(step, folder)
+        path = self.run_engine(FakeMonid(routes()), agents=late, bell=100, now=timed["now"], sleep=sleep)
+        self.assertGreater(self.clock[0], 100)
+        self.assertEqual(len(self.table(path, "Warm paths")), 3)
+        self.assertEqual(self.flags_of(path), {"Roger S. McIntyre": None})
+        self.assertFalse(any("not checked" in (r["reason"] or "") for r in self.table(path, "Dropped")))
+        self.assertEqual([e for e in self.log() if e["event"].startswith("agent")], [])
+
+    def test_a_stalled_agent_is_replaced_and_the_fresh_agents_verdicts_finish_the_run(self):
+        agents = FakeAgents(REVIEW, SEARCHES)
+
+        def hook(step, folder):                              # the first A-Z agents never answer; the fresh ones do
+            if step != "step9_az_check" or any("_r1" in name for name in os.listdir(folder)):
+                agents(step, folder)
+        path = self.run_engine(FakeMonid(routes()), agents=hook, bell=100, **self.timed())
+        self.assertEqual((len(self.table(path, "Warm paths")), self.flags_of(path)), (3, {"Roger S. McIntyre": None}))
+        replaced = [e for e in self.log() if e["event"] == "agent stalled, replaced"]
+        self.assertEqual({(e["step"], e["replacement"]) for e in replaced}, {("step9_az_check", 1)})
+        self.assertTrue(all(os.path.isfile(e["task"]) and e["task"].endswith("_r1.json") for e in replaced))
+        self.assertEqual(len([line for line in self.said if line.startswith("agent stalled, replaced")]), len(replaced))
+        self.assertEqual(self.clock[0], 605)                 # 10 minutes with no verdict file, then one look
+
+    def test_rows_no_a_z_agent_checked_go_to_extras_flagged_not_checked_never_to_dropped(self):
+        path = self.run_engine(FakeMonid(routes()), agents=self.silent("step9_az_check"), bell=10 ** 6, **self.timed())
+        self.assertEqual(self.table(path, "Warm paths"), [])
+        self.assertEqual(self.flags_of(path), {
+            "Alan Turing": "not checked: step9_az_check; engine link not verified: https://www.linkedin.com/in/alan-turing-99",
+            "Jane Doe": "not checked: step9_az_check; engine link not verified: https://www.linkedin.com/in/jane-doe-7",
+            "Marc Chodorow": "not checked: step9_az_check; engine link not verified: "
+                             "https://www.linkedin.com/in/marc-chodorow-1",
+            "Roger S. McIntyre": "not checked: step9_az_check"})
+        self.assertEqual(set(self.dropped(path)), {"Paul Kudlow", "Omega Funds"})        # what the name review deleted
+        row = self.table(path, "Extras")[0]
+        self.assertEqual([row[k] for k in ("linkedin", "linkedin_status", "strength", "hook", "opener", "reason")],
+                         [None, "none", None, None, None, None])     # nothing the A-Z agent writes is made up
+        events = [e["event"] for e in self.log() if e["event"].startswith("agent")]
+        self.assertEqual((events.count("agent stalled, replaced"), events.count("agent verdict missing: not checked")),
+                         (3 * 4, 4))                         # 4 batches, each replaced 3 times
+        self.assertEqual(self.clock[0], 4 * 600)             # 40 minutes: no wait is endless
+
+    def test_rows_a_final_check_never_checked_are_kept_and_go_to_extras_flagged(self):
+        path = self.run_engine(FakeMonid(routes()), agents=self.silent("step9_check1"), bell=10 ** 6, **self.timed())
+        self.assertEqual(self.table(path, "Warm paths"), [])
+        self.assertEqual(self.flags_of(path), dict.fromkeys(
+            ("Jane Doe", "Alan Turing", "Marc Chodorow", "Roger S. McIntyre"), "not checked: step9_check1"))
+        self.assertEqual(set(self.dropped(path)), {"Paul Kudlow", "Omega Funds"})
+
+    def test_a_row_marked_not_checked_is_never_dropped_by_a_later_check_or_as_a_duplicate(self):
+        agents = FakeAgents(REVIEW, SEARCHES, check2={"Jane Doe": "namesake"},
+                            az={"Alan Turing": {"verdict": "FALSE", "reason": "only tagged"}})
+        hook = lambda step, folder: None if step == "step9_check1" else agents(step, folder)
+        path = self.run_engine(FakeMonid(routes()), agents=hook, bell=10 ** 6, **self.timed())
+        flags = self.flags_of(path)
+        self.assertEqual(flags["Jane Doe"], "not checked: step9_check1; final check (agents), check 2: namesake; "
+                                            "deep check DROP_ROW: Paul Kudlow")      # not even then
+        self.assertEqual(flags["Alan Turing"], "not checked: step9_check1; engine link not verified: "
+                                               "https://www.linkedin.com/in/alan-turing-99")
+        alan = next(r for r in self.table(path, "Extras") if r["person"] == "Alan Turing")
+        self.assertEqual(alan["reason"], "final check FALSE: only tagged")
+        self.assertEqual(set(self.dropped(path)), {"Paul Kudlow", "Omega Funds"})
+
+    def test_names_no_agent_reviewed_are_kept_as_found_and_go_to_extras_flagged(self):
+        path = self.run_engine(FakeMonid(routes()), agents=self.silent("step4_names"), bell=10 ** 6, **self.timed())
+        self.assertEqual({r["person"] for r in self.table(path, "Warm paths")}, {"Alan Turing", "Marc Chodorow"})
+        self.assertEqual(self.flags_of(path), dict.fromkeys(
+            ("Jane Doe", "Omega Funds", "Paul Kudlow", "RS McIntyre", "Roger S. McIntyre"), "not checked: step4_names_1"))
+        self.assertEqual(self.dropped(path), {})
+
+    def test_a_step_that_makes_no_rows_moves_on_with_nothing_when_nobody_answers(self):
+        for steps, rows in ((("step8b",), 4), (("step7_searches",), 3)):
             self.out, self.calls, self.slept = tempfile.mkdtemp(), tempfile.mkdtemp(), []
             self.investors = os.path.join(self.out, "investors.json")
             self.write([PAUL])
-            path = self.run_engine(FakeMonid(routes()), agents=self.silent(*steps), bell=10 ** 6, batch_minutes=1,
-                                   **self.timed())
-            self.assertEqual({r[2] for r in self.sheet(path)}, rows, steps)
-
-    def test_the_wait_for_agents_ends_at_the_bell_when_no_batch_limit_is_given(self):
-        path = self.run_engine(FakeMonid(routes()), agents=self.silent("step9_az_check"), bell=100, **self.timed())
-        self.assertEqual(self.sheet(path), [])
-        self.assertTrue(any(e["event"] == "agent verdict missing: the item is dropped" and e["why"].endswith("at the bell")
-                            for e in self.log()))
+            path = self.run_engine(FakeMonid(routes()), agents=self.silent(*steps), bell=10 ** 6, **self.timed())
+            self.assertEqual(len(self.sheet(path)), rows, steps)
+            missing = [e for e in self.log() if e["event"] == "agent verdict missing: not checked"]
+            self.assertTrue(missing and all(e["step"].startswith(steps) for e in missing))
+            self.assertEqual(self.flags_of(path), {"Roger S. McIntyre": None})
 
     def test_a_run_started_again_after_the_bell_writes_its_file_from_what_is_kept_with_no_call(self):
         fake = FakeMonid(routes())
@@ -1294,7 +1350,7 @@ class Run(unittest.TestCase):
 
     def test_the_supervise_command_starts_the_run_command_with_the_same_arguments(self):
         arguments = ["--investors", self.investors, "--budget", "5", "--bell", "2026-12-08T16:00:00+00:00",
-                     "--batch-minutes", "30", "--out", self.out, "--calls", self.calls]
+                     "--out", self.out, "--calls", self.calls]
         with mock.patch.dict(os.environ, {"MONID_API_KEY": "k"}), \
                 mock.patch.object(cli.subprocess, "call", return_value=0) as call:
             with self.assertRaises(SystemExit) as done:
@@ -1303,31 +1359,59 @@ class Run(unittest.TestCase):
         call.assert_called_once_with([cli.sys.executable, "-m", "wpe3", "run"] + arguments)
 
     def test_the_line_that_starts_the_supervisor_at_boot_or_session_start_is_documented(self):
-        self.assertIn("nohup python -m wpe3 supervise --investors FILE --budget N --bell ISO --batch-minutes N "
+        self.assertIn("nohup python -m wpe3 supervise --investors FILE --budget N --bell ISO "
                       "--out DIR --calls DIR", cli.START_LINE)
+        self.assertEqual(cli.CRON_LINE, "@reboot MONID_API_KEY=<key> /home/user/wpe3/start_supervise.sh FILE N ISO DIR DIR")
         self.assertIn("START_LINE", cli.__doc__)
-        self.assertIn("@reboot", cli.__doc__)
+        self.assertIn("start_supervise.sh", cli.__doc__)
 
-    def test_the_batch_time_limit_is_given_on_the_command_line_and_reaches_the_run(self):
+    SCRIPT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "start_supervise.sh")
+
+    def test_the_start_file_starts_the_supervisor_with_the_five_values_and_holds_the_crontab_line(self):
+        import subprocess
+        import time
+        with open(self.SCRIPT) as f:
+            self.assertIn("#   " + cli.CRON_LINE + "\n", f.read())
+        self.assertTrue(os.access(self.SCRIPT, os.X_OK))
+        bin_folder, got = tempfile.mkdtemp(), os.path.join(self.out, "got.txt")
+        with open(os.path.join(bin_folder, "python"), "w") as f:                 # stands in for the engine
+            f.write('#!/bin/sh\nprintf "%%s\\n" "$PWD" "$MONID_API_KEY" "$@" > "%s"\n' % got)
+        os.chmod(os.path.join(bin_folder, "python"), 0o755)
+        env = dict(os.environ, PATH=bin_folder + os.pathsep + os.environ["PATH"], MONID_API_KEY="k")
+        out = os.path.join(self.out, "new out")
+        values = [self.investors, "5", "2026-12-08T16:00:00+00:00", out, self.calls]
+        self.assertEqual(subprocess.call(["sh", self.SCRIPT] + values, env=env, cwd="/"), 0)
+        for _ in range(100):
+            if os.path.exists(got) and os.path.getsize(got):
+                break
+            time.sleep(0.05)
+        with open(got) as f:
+            self.assertEqual(f.read().split("\n")[:-1], [
+                os.path.dirname(self.SCRIPT), "k", "-m", "wpe3", "supervise", "--investors", values[0], "--budget", "5",
+                "--bell", values[2], "--out", out, "--calls", self.calls])
+        self.assertTrue(os.path.exists(os.path.join(out, "supervise.log")))
+        quiet = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+        self.assertEqual(subprocess.call(["sh", self.SCRIPT] + values[:4], env=env, **quiet), 2)   # a value is missing
+        self.assertEqual(subprocess.call(["sh", self.SCRIPT] + values, env=dict(env, MONID_API_KEY=""), **quiet), 2)
+
+    def test_there_is_no_batch_time_limit_on_the_command_line(self):
         arguments = ["run", "--investors", self.investors, "--budget", "5", "--bell", "2026-12-08T16:00:00+00:00",
                      "--out", self.out, "--calls", self.calls]
         with mock.patch.dict(os.environ, {"MONID_API_KEY": "k"}), mock.patch.object(cli, "run") as run:
             with self.assertRaises(SystemExit):
-                cli.main(arguments)                          # no batch time limit given: refused, not assumed
-            with self.assertRaises(SystemExit):
-                cli.main(arguments + ["--batch-minutes", "0"])
-            cli.main(arguments + ["--batch-minutes", "30"])
-        self.assertEqual(run.call_args.kwargs, {"batch_minutes": 30.0})
+                cli.main(arguments + ["--batch-minutes", "30"])
+            cli.main(arguments)
+        self.assertEqual(run.call_args.kwargs, {})
 
     # ---- the command line ----------------------------------------------------------------
 
     def test_the_command_line(self):
         with self.assertRaises(SystemExit):
             cli.main(["run", "--investors", self.investors, "--budget", "5", "--bell", "2026-12-08T16:00:00",
-                      "--batch-minutes", "30", "--out", self.out, "--calls", self.calls])     # a bell with no time zone
+                      "--out", self.out, "--calls", self.calls])          # a bell with no time zone
         with self.assertRaises(SystemExit):
             cli.main(["run", "--investors", self.investors, "--budget", "5", "--bell", "2026-12-08T16:00:00+00:00",
-                      "--batch-minutes", "30", "--out", self.out])        # no folder of saved replies
+                      "--out", self.out])                                 # no folder of saved replies
         self.assertEqual(cli.bell_time("2026-12-08T16:00:00+00:00"), cli.bell_time("2026-12-08T17:00:00+01:00"))
 
 

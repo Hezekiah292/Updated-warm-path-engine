@@ -393,7 +393,9 @@ class Engine:
                                   self.agents, missing=agents.no_review)
         for item, p in zip(items, to_review):
             verdict = verdicts[item["id"]]
-            if verdict["verdict"] == "delete":
+            if verdict.get("not_checked"):        # no agent reviewed it: kept as found, marked
+                p["not_checked"] = [step]
+            elif verdict["verdict"] == "delete":
                 p["deleted"] = True
                 self.drop(p, "name review (agent): " + verdict["reason"])
             else:

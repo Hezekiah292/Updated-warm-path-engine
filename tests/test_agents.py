@@ -33,7 +33,7 @@ class AgentTaskFiles(unittest.TestCase):
     def test_a_step_is_split_over_at_most_20_agents_and_every_item_is_in_one_batch(self):
         waiting = self.tasks().write("step4_names", "do it", items(45))
         self.assertEqual(len(waiting), 20)
-        ids = sorted(item["id"] for _, batch in waiting for item in batch)
+        ids = sorted(item["id"] for batch in waiting for item in batch["items"])
         self.assertEqual(ids, sorted(item["id"] for item in items(45)))
 
     def test_the_engine_pauses_until_every_batch_has_its_verdict_file(self):
@@ -43,7 +43,7 @@ class AgentTaskFiles(unittest.TestCase):
 
         def one_more_file_per_look(seconds):
             self.slept.append(seconds)
-            missing = [path for path, _ in waiting if not os.path.exists(path)]
+            missing = [b["paths"][0] for b in waiting if not os.path.exists(b["paths"][0])]
             batch = missing[0][:-len(".verdict.json")] + ".json"
             only = tempfile.mkdtemp()
             os.link(batch, os.path.join(only, os.path.basename(batch)))
@@ -57,7 +57,7 @@ class AgentTaskFiles(unittest.TestCase):
     def test_an_incomplete_verdict_file_is_said_and_waited_for(self):
         tasks = self.tasks()
         waiting = tasks.write("step4_names", "do it", items(1))
-        path = waiting[0][0]
+        path = waiting[0]["paths"][0]
         with open(path, "w") as f:
             json.dump({"verdicts": [{"id": "n1", "verdict": "keep", "name": "Name 1"}]}, f)       # no quote
 
@@ -122,64 +122,142 @@ class AgentTaskFiles(unittest.TestCase):
         self.assertFalse(ok({"name": "Alan Turing", "tie": "cofounder"}))     # no quote
         self.assertFalse(agents.review_verdict({"verdict": "keep"}, item))
 
-    # ---- no wait without a limit ---------------------------------------------------------
+    # ---- a stalled agent is replaced; no wait is endless ---------------------------------
 
-    def timed(self, bell=None, limit=None, hook=None):
+    def timed(self, hook=None):
         """Tasks whose clock every pause moves on."""
         self.clock, self.logged = [0], []
 
         def sleep(seconds):
             self.slept.append(seconds)
             self.clock[0] += seconds
-            if len(self.slept) > 500:
+            if len(self.slept) > 2000:
                 raise AssertionError("the wait never ends")
-        return agents.AgentTasks(self.out, self.said.append, sleep, hook, lambda: self.clock[0], bell, limit,
+        return agents.AgentTasks(self.out, self.said.append, sleep, hook, lambda: self.clock[0],
                                  lambda event, **facts: self.logged.append(dict(facts, event=event)))
 
-    def test_a_wait_for_verdicts_ends_at_the_bell_and_the_missing_items_get_the_steps_default(self):
-        tasks = self.timed(bell=12)
-        verdicts = tasks.ask("step4_names", "do it", items(2), agents.name_verdict, missing=agents.no_review)
-        self.assertEqual(self.slept, [5, 5, 5])              # looked at 0, 5, 10 and, the bell rung, at 15
-        self.assertEqual({k: v["verdict"] for k, v in verdicts.items()}, {"n1": "delete", "n2": "delete"})
-        self.assertEqual(verdicts["n1"]["reason"], "not reviewed: no valid agent verdict in time")
-        self.assertEqual([(e["event"], e["step"], e["item"], e["why"]) for e in self.logged], [
-            ("agent verdict missing: the item is dropped", "step4_names", "n1", "no verdict file at the bell"),
-            ("agent verdict missing: the item is dropped", "step4_names", "n2", "no verdict file at the bell")])
-        self.assertTrue(any("item n1 has no valid verdict" in line for line in self.said))
+    def folder(self, step="step4_names"):
+        return os.path.join(self.out, "agent_tasks", step)
+
+    def task_files(self, step="step4_names"):
+        return sorted(n for n in os.listdir(self.folder(step)) if not n.endswith(".verdict.json"))
+
+    def test_the_timing_of_the_stall_watch(self):
+        self.assertEqual((agents.STALL_SECONDS, agents.REPLACEMENTS), (600, 3))
+
+    def test_the_wait_for_agents_has_no_bell_and_no_batch_time_limit(self):
+        import inspect
+        wanted = set(inspect.signature(agents.AgentTasks.__init__).parameters)
+        self.assertEqual(wanted, {"self", "out", "say", "sleep", "on_written", "now", "log"})
+
+    def test_a_batch_with_no_verdict_file_for_10_minutes_is_issued_again_for_a_fresh_agent(self):
+        launched = []
+
+        def hook(step, folder):                              # whoever starts the agents is told again
+            launched.append(self.task_files())
+            if len(launched) == 2:                           # the fresh agent answers
+                FakeAgents()(step, folder)
+        tasks = self.timed(hook)
+        verdicts = tasks.ask("step4_names", "do it", items(2), agents.name_verdict, agents=1, missing=agents.no_review)
+        self.assertEqual({k: v["verdict"] for k, v in verdicts.items()}, {"n1": "keep", "n2": "keep"})
+        self.assertEqual(self.clock[0], 605)                 # replaced at 10 minutes, read at the next look
+        first, new = launched[1]
+        self.assertEqual((launched[0], new), ([first], first[:-len(".json")] + "_r1.json"))
+        with open(os.path.join(self.folder(), new)) as f:
+            task = json.load(f)
+        self.assertEqual((task["step"], task["instructions"], task["items"], task["replaces"], task["replacement"]),
+                         ("step4_names", "do it", items(2), first, 1))
+        self.assertEqual([(e["event"], e["step"], e["replacement"], e["task"]) for e in self.logged],
+                         [("agent stalled, replaced", "step4_names", 1, os.path.join(self.folder(), new))])
+        self.assertTrue(any(line.startswith("agent stalled, replaced") and new in line for line in self.said))
+
+    def test_verdicts_already_written_are_kept_and_only_the_rest_goes_to_the_fresh_agent(self):
+        def hook(step, folder):
+            for path in glob.glob(os.path.join(folder, "batch_*.json")):
+                if path.endswith(".verdict.json") or os.path.exists(path[:-len(".json")] + ".verdict.json"):
+                    continue
+                with open(path) as f:
+                    ids = [i["id"] for i in json.load(f)["items"]]
+                with open(path[:-len(".json")] + ".verdict.json", "w") as f:        # the first item only, then stalls
+                    json.dump({"verdicts": [{"id": ids[0], "verdict": "keep", "name": "Name %s" % ids[0][1:],
+                                             "quote": "by Jane Doe"}]}, f)
+        tasks = self.timed(hook)
+        verdicts = tasks.ask("step4_names", "do it", items(3), agents.name_verdict, agents=1, missing=agents.no_review)
+        self.assertEqual([verdicts[k].get("not_checked", False) for k in ("n1", "n2", "n3")], [False] * 3)
+        asked = []
+        for name in self.task_files():
+            with open(os.path.join(self.folder(), name)) as f:
+                asked.append([i["id"] for i in json.load(f)["items"]])
+        self.assertEqual(asked, [["n1", "n2", "n3"], ["n2", "n3"], ["n3"]])
+        self.assertEqual(len(os.listdir(os.path.join(self.out, "agent_verdicts", "step4_names"))), 3)
+
+    def test_a_verdict_file_that_grows_is_no_stall(self):
+        tasks = self.timed()
+        waiting = tasks.write("step4_names", "do it", items(1))
+        path, text = waiting[0]["paths"][0], [""]
+        sleep = tasks.sleep
+
+        def growing(seconds):                                # the agent writes on, a little every 5 minutes
+            sleep(seconds)
+            if self.clock[0] % 300 == 0 and self.clock[0] <= 3000:
+                text[0] += " "
+                done = self.clock[0] == 3000
+                with open(path, "w") as f:
+                    f.write(json.dumps({"verdicts": [{"id": "n1", "verdict": "keep", "name": "Name 1",
+                                                      "quote": "by Jane Doe"}]}) if done else "{" + text[0])
+        tasks.sleep = growing
+        self.assertEqual(tasks.verdicts(waiting, agents.name_verdict, missing=agents.no_review)["n1"]["verdict"], "keep")
+        self.assertEqual((self.clock[0], self.logged), (3000, []))       # 50 minutes, and never replaced
+
+    def test_after_3_replacements_the_items_are_not_checked_and_no_wait_is_endless(self):
+        tasks = self.timed()
+        verdicts = tasks.ask("step9_check1", "do it", items(2), agents.check_verdict, agents=1, missing=agents.no_check)
+        self.assertEqual(verdicts, {"n1": {"id": "n1", "verdict": "keep", "not_checked": True},
+                                    "n2": {"id": "n2", "verdict": "keep", "not_checked": True}})
+        self.assertEqual(self.clock[0], 4 * 600)             # the first agent and 3 fresh ones, 10 minutes each
+        self.assertEqual([e["event"] for e in self.logged],
+                         ["agent stalled, replaced"] * 3 + ["agent verdict missing: not checked"] * 2)
+        self.assertEqual([e.get("replacement") for e in self.logged[:3]], [1, 2, 3])
+        self.assertEqual(self.logged[-1]["why"], "no verdict file after 3 replacements of a stalled agent")
+        self.assertEqual(len(self.task_files("step9_check1")), 4)
         self.assertFalse(os.path.exists(os.path.join(self.out, "agent_verdicts")))      # a default is not kept
 
-    def test_each_batch_has_its_own_time_limit_well_before_the_bell(self):
-        tasks = self.timed(bell=10 ** 6, limit=12)
-        verdicts = tasks.ask("step7_searches", "do it", items(1), agents.searches_verdict, missing=agents.no_searches)
-        self.assertEqual((verdicts["n1"]["searches"], self.slept), ([], [5, 5, 5]))
-        self.assertEqual(self.logged[0]["why"], "no verdict file at the batch time limit")
-
-    def test_only_the_missing_or_invalid_items_are_dropped_the_valid_ones_of_the_batch_count(self):
-        def half(step, folder):                              # an agent answers one item well, one badly, skips one
+    def test_a_verdict_file_that_stays_wrong_is_a_stall_too(self):
+        def wrong(step, folder):
             for path in glob.glob(os.path.join(folder, "batch_*.json")):
-                with open(path[:-len(".json")] + ".verdict.json", "w") as f:
-                    json.dump({"verdicts": [{"id": "n1", "verdict": "keep", "name": "Name 1", "quote": "by Jane Doe"},
-                                            {"id": "n2", "verdict": "keep", "name": "Name 2", "quote": "not there"}]}, f)
-        tasks = self.timed(bell=12, hook=half)
-        verdicts = tasks.ask("step4_names", "do it", items(3), agents.name_verdict, agents=1, missing=agents.no_review)
-        self.assertEqual([verdicts[k]["verdict"] for k in ("n1", "n2", "n3")], ["keep", "delete", "delete"])
-        self.assertEqual([(e["item"], e["why"]) for e in self.logged], [
-            ("n2", "the verdict for item n2 is not complete at the bell"),
-            ("n3", "the verdict for item n2 is not complete at the bell")])
+                if not path.endswith(".verdict.json"):
+                    with open(path[:-len(".json")] + ".verdict.json", "w") as f:
+                        f.write('{"verdicts": []}')
+        tasks = self.timed(wrong)
+        verdicts = tasks.ask("step7_searches", "do it", items(1), agents.searches_verdict, missing=agents.no_searches)
+        self.assertEqual((verdicts["n1"]["searches"], self.clock[0]), ([], 2415))    # each new wrong file: one look
+        self.assertEqual(self.logged[-1]["why"], "no verdict for item n1 after 3 replacements of a stalled agent")
 
-    def test_after_the_bell_the_verdicts_that_are_there_are_still_read(self):
-        tasks = self.timed(bell=0, hook=FakeAgents())
-        verdicts = tasks.ask("step4_names", "do it", items(3), agents.name_verdict, missing=agents.no_review)
-        self.assertEqual(([v["verdict"] for v in verdicts.values()], self.slept, self.logged), (["keep"] * 3, [], []))
+    def test_a_replaced_agents_late_verdict_file_still_counts(self):
+        tasks = self.timed()
+        waiting = tasks.write("step4_names", "do it", items(1))
+        sleep = tasks.sleep
 
-    def test_what_a_step_does_with_an_item_nobody_checked_in_time(self):
-        self.assertEqual(agents.no_review({"kind": "reply"}), {"names": []})
-        self.assertEqual(agents.no_finding({}), {"missed": [], "links": []})
-        self.assertEqual(agents.no_check({}), {"verdict": "remove", "reason": agents.NOT_CHECKED})
-        self.assertEqual(agents.no_deep_check({})["verdict"], "DROP_ROW")
-        self.assertEqual(agents.no_az({}), {"verdict": "FALSE", "reason": agents.NOT_CHECKED, "not_checked": True})
-        with self.assertRaises(TimeoutError):                # and never a wait with no way out
-            self.timed(bell=0).ask("step4_names", "do it", items(1), agents.name_verdict)
+        def late(seconds):
+            sleep(seconds)
+            if self.clock[0] == 900:                         # the first agent, replaced at 600, answers after all
+                with open(waiting[0]["paths"][0], "w") as f:
+                    json.dump({"verdicts": [{"id": "n1", "verdict": "keep", "name": "Name 1", "quote": "by Jane Doe"}]}, f)
+        tasks.sleep = late
+        self.assertEqual(tasks.verdicts(waiting, agents.name_verdict, missing=agents.no_review)["n1"]["name"], "Name 1")
+        self.assertEqual(self.clock[0], 900)
+
+    def test_what_a_step_does_with_an_item_no_agent_checked(self):
+        self.assertEqual(agents.NOT_CHECKED, "not checked")
+        self.assertEqual(agents.no_review({"kind": "reply"}), {"names": [], "not_checked": True})
+        self.assertEqual(agents.no_review({"kind": "name"}), {"verdict": "keep", "not_checked": True})
+        self.assertEqual(agents.no_searches({}), {"searches": [], "not_checked": True})
+        self.assertEqual(agents.no_finding({}), {"missed": [], "links": [], "not_checked": True})
+        self.assertEqual(agents.no_check({}), {"verdict": "keep", "not_checked": True})      # never remove
+        self.assertEqual(agents.no_deep_check({}), {"verdict": "KEEP", "quote": "", "not_checked": True})
+        self.assertEqual(agents.no_az({}), {"not_checked": True})                             # never FALSE
+        with self.assertRaises(TimeoutError):                # a step with no default still ends
+            self.timed().ask("step4_names", "do it", items(1), agents.name_verdict)
 
     # ---- verdicts kept per item ----------------------------------------------------------
 

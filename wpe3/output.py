@@ -26,6 +26,8 @@ def final_check(people, tasks, store):
     """Two separate agent checks over all rows. A row both checks fail is dropped. A row only
     one check fails goes to the deep check, one more agent batch: DROP_ROW drops the row,
     REMOVE_LINK keeps the row without its link, KEEP keeps it. Code removes nothing by itself.
+    A row a check's agents never checked (stalled, replaced 3 times) is kept and marked not
+    checked; a row marked not checked is never removed here.
     Returns (kept, removed); each removed row has its reason in "removed"."""
     items = [{"id": "r%d" % i, "investor": p["investor"], "investor_linkedin": p["investor_linkedin"],
               "name": p["name"], "name_as_found": p["found_as"], "link": p["link"],
@@ -37,6 +39,8 @@ def final_check(people, tasks, store):
     begun = [tasks.begin("step9_check%d" % n, agents.FINAL_CHECK % n, items, valid=agents.check_verdict)
              for n in (1, 2)]                    # both checks are out at once
     checks = [tasks.end(b, agents.check_verdict, missing=agents.no_check) for b in begun]
+    unchecked = {item["id"]: ["step9_check%d" % n for n, check in enumerate(checks, 1)
+                              if check[item["id"]].get("not_checked")] for item in items}
     failed = {item["id"]: ["check %d: %s" % (n, check[item["id"]]["reason"])
                            for n, check in enumerate(checks, 1)
                            if check[item["id"]]["verdict"] == "remove"] for item in items}
@@ -47,9 +51,14 @@ def final_check(people, tasks, store):
     kept, removed = [], []
     for item, p in zip(items, people):
         why, verdict = "; ".join(failed[item["id"]]), deep.get(item["id"])
-        if verdict:
+        if verdict and verdict.get("not_checked"):
+            unchecked[item["id"]].append("step9_deep_check")
+        elif verdict:
             why += "; deep check %s: %s" % (verdict["verdict"], verdict["quote"])
-        if len(failed[item["id"]]) == 2 or (verdict and verdict["verdict"] == "DROP_ROW"):
+        if unchecked[item["id"]] or p.get("not_checked"):        # never removed; its place is Extras
+            p = dict(p, not_checked=list(p.get("not_checked", [])) + unchecked[item["id"]])
+            kept.append(dict(p, check_failed="final check (agents), " + why) if why else p)
+        elif len(failed[item["id"]]) == 2 or (verdict and verdict["verdict"] == "DROP_ROW"):
             removed.append(dict(p, removed="final check (agents), " + why))
         elif verdict and verdict["verdict"] == "REMOVE_LINK":
             kept.append(dict(p, link="", link_from="", link_removed=why))
@@ -63,7 +72,9 @@ def az_check(people, tasks, store):
     TRUE or FALSE per row with an exact quote from the raw files. The verdict files must carry
     an "agent_id", and one that is in a deep-search (step 8b) verdict file is refused.
     Returns (passed, failed): a passed row has the agent's verdict in "az"; a failed row has
-    its reason in "removed"."""
+    its reason in "removed". A row no A-Z agent checked (stalled, replaced 3 times), and a
+    row an earlier step marked not checked, is never failed: it is passed on, marked not
+    checked, with the columns only the A-Z agent writes left empty."""
     items = [{"id": "z%d" % i, "investor": p["investor"], "investor_linkedin": p["investor_linkedin"],
               "firm": p.get("firm", ""), "name": p["name"], "name_as_found": p["found_as"],
               "link": p["link"], "link_from": p["link_from"], "link_note": p.get("link_note", ""),
@@ -80,9 +91,15 @@ def az_check(people, tasks, store):
     passed, failed = [], []
     for item, p in zip(items, people):
         v = verdicts[item["id"]]
-        if v["verdict"] == "FALSE":              # also a row no agent checked in time
-            failed.append(dict(p, removed=v["reason"] if v.get("not_checked")
-                               else "final check FALSE: " + v["reason"].strip()))
+        if v.get("not_checked") or (p.get("not_checked") and v["verdict"] == "FALSE"):
+            said = "" if v.get("not_checked") else "final check FALSE: " + v["reason"].strip()
+            steps = list(p.get("not_checked", [])) + ([agents.AZ_STEP] if v.get("not_checked") else [])
+            az = dict({k: "" for k in AZ_WRITES + ("link_reason", "strength", "link")},
+                      reason=said, link_status="none", files=[])
+            passed.append(dict(p, az=az, not_checked=steps))
+            continue
+        if v["verdict"] == "FALSE":
+            failed.append(dict(p, removed="final check FALSE: " + v["reason"].strip()))
             continue
         verified = v["link_status"] == "verified"
         files = [agents.az_file(v.get(k), item) for k in ("evidence_file", "link_file")]
@@ -190,16 +207,19 @@ def same_person(a, b):
 
 def order(p):
     """Strength (strong, medium, weak), then more evidence files, then the person's name."""
-    return STRENGTH_ORDER[p["az"]["strength"]], -len(files_of(p)), p["name"]
+    return STRENGTH_ORDER.get(p["az"]["strength"], len(STRENGTH_ORDER)), -len(files_of(p)), p["name"]
 
 
 def route(passed):
     """Sheet routing for the rows the A-Z check passed. Duplicates per investor, across both
     sheets, are removed; kept is the row with a link, then the stronger, then the one with more
-    evidence files. Returns (warm paths: with a verified link, extras: no link, duplicates:
-    each with "removed")."""
-    best_first = sorted(passed, key=lambda p: (not p["az"]["link"], STRENGTH_ORDER[p["az"]["strength"]],
-                                               -len(files_of(p))))
+    evidence files. A row marked not checked always goes to Extras and is never removed as a
+    duplicate. Returns (warm paths: with a verified link, extras: no link or not checked,
+    duplicates: each with "removed")."""
+    unchecked = [p for p in passed if p.get("not_checked")]
+    best_first = sorted([p for p in passed if not p.get("not_checked")],
+                        key=lambda p: (not p["az"]["link"], STRENGTH_ORDER[p["az"]["strength"]],
+                                       -len(files_of(p))))
     kept, duplicates = [], []
     for p in best_first:
         twin = next((k for k in kept if k["investor"] == p["investor"] and same_person(k, p)), None)
@@ -207,8 +227,9 @@ def route(passed):
             duplicates.append(dict(p, removed="duplicate of " + twin["name"]))
         else:
             kept.append(p)
-    kept = [p for p in passed if any(p is k for k in kept)]          # in the run's order again
-    return ([p for p in kept if p["az"]["link"]], [p for p in kept if not p["az"]["link"]], duplicates)
+    kept = [p for p in passed if any(p is k for k in kept + unchecked)]      # in the run's order again
+    return ([p for p in kept if p["az"]["link"] and not p.get("not_checked")],
+            [p for p in kept if not p["az"]["link"] or p.get("not_checked")], duplicates)
 
 
 def ranks(rows, group):
@@ -221,7 +242,9 @@ def ranks(rows, group):
 
 
 def flags(p):
-    said = ["new from raw-file search"] if p.get("source_part") == "raw_search" else []
+    said = ["%s: %s" % (agents.NOT_CHECKED, ", ".join(p["not_checked"]))] if p.get("not_checked") else []
+    said += [p["check_failed"]] if p.get("check_failed") else []
+    said += ["new from raw-file search"] if p.get("source_part") == "raw_search" else []
     said += [p[k] for k in ("note", "link_note") if p.get(k)]
     if p.get("link_removed"):
         said.append("link removed by the deep check: " + p["link_removed"])

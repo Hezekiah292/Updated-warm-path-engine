@@ -1,5 +1,6 @@
 """Agent tasks: the engine writes batch files under <out>/agent_tasks/<step>/, pauses, and
-continues when every batch has its verdict file. The agents are started outside the engine."""
+continues when every batch has its verdict file. The agents are started outside the engine;
+a stalled one is replaced (see AgentTasks)."""
 import hashlib
 import json
 import os
@@ -11,6 +12,8 @@ from .people import slug_of, strings_in
 
 AGENTS = 20              # a step's items are split over up to 20 agents, one batch each
 LOOK_EVERY = 5           # seconds between looks for the verdict files
+STALL_SECONDS = 600      # a batch whose verdict file has not appeared or grown for 10 minutes is stalled
+REPLACEMENTS = 3         # a stalled batch is issued again for a fresh agent up to 3 times
 
 NAME_REVIEW = (
     'Name review. There are two kinds of item. An item of kind "name" is a name code read from '
@@ -315,34 +318,39 @@ def az_verdict(v, item):
         flat(norm(item[k])) in quote for k in ("name", "name_as_found") if item.get(k))
 
 
-NOT_CHECKED = "not checked: no valid agent verdict in time"
+NOT_CHECKED = "not checked"
 
 
 def no_review(item):
-    """Name review with no valid verdict in time: the name is not kept, the reply gives no names."""
+    """Name review nobody did: a name code read is kept as it was found, marked not checked;
+    an unread reply gives no names (there is no row yet to keep)."""
     if item.get("kind") == "reply":
-        return {"names": []}
-    return {"verdict": "delete", "reason": "not reviewed: no valid agent verdict in time"}
+        return {"names": [], "not_checked": True}
+    return {"verdict": "keep", "not_checked": True}
 
 
 def no_searches(item):
-    return {"searches": []}
+    return {"searches": [], "not_checked": True}
 
 
 def no_check(item):
-    return {"verdict": "remove", "reason": NOT_CHECKED}
+    return {"verdict": "keep", "not_checked": True}
 
 
 def no_deep_check(item):
-    return {"verdict": "DROP_ROW", "quote": NOT_CHECKED}
+    return {"verdict": "KEEP", "quote": "", "not_checked": True}
 
 
 def no_finding(item):
-    return {"missed": [], "links": []}
+    return {"missed": [], "links": [], "not_checked": True}
 
 
 def no_az(item):
-    return {"verdict": "FALSE", "reason": NOT_CHECKED, "not_checked": True}
+    return {"not_checked": True}
+
+
+def as_text(batch):
+    return json.dumps(batch, ensure_ascii=False, indent=1, sort_keys=True)
 
 
 def item_key(item):
@@ -355,24 +363,31 @@ def item_key(item):
 
 
 class AgentTasks:
-    """`deadline` is the bell: no wait for verdicts goes on after it. `batch_limit` is the
-    seconds one batch may take from the moment its wait starts. When either runs out, the
-    items with no valid verdict get the step's `missing` verdict, logged, and the run moves
-    on. Every valid verdict is kept per item under <out>/agent_verdicts/<step>/, so after a
-    restart only the items that are new or changed are asked again."""
+    """The bell does not end agent work, and there is no time limit for a batch. Instead every
+    batch is watched: when its verdict file has not appeared or grown for STALL_SECONDS, the
+    agent is taken as stalled and the batch is issued again for a fresh agent (a new task file
+    with the items that still have no valid verdict; the verdicts already written are kept).
+    After REPLACEMENTS replacements of one batch, its items that still have no valid verdict
+    get the step's `missing` verdict ("not checked"), logged; no wait is endless. Every valid
+    verdict is kept per item under <out>/agent_verdicts/<step>/, so after a restart only the
+    items that are new or changed are asked again.
 
-    def __init__(self, out, say, sleep=time.sleep, on_written=None, now=time.time, deadline=None,
-                 batch_limit=None, log=None):
+    How a replacement agent is started: the engine starts no agent. It (1) writes the new task
+    file batch_NN_X_rK.json next to the stalled one, in the same form (step, instructions,
+    items) plus "replaces" and "replacement"; (2) prints and logs "agent stalled, replaced"
+    with that file's path; (3) calls `on_written(step, folder)` again, when one is given.
+    Whoever starts the agents (the leader's session) starts one fresh agent for every task
+    file in <out>/agent_tasks/<step>/ that has no <task>.verdict.json yet."""
+
+    def __init__(self, out, say, sleep=time.sleep, on_written=None, now=time.time, log=None):
         self.folder = os.path.join(out, "agent_tasks")
         self.kept = os.path.join(out, "agent_verdicts")
         self.say, self.sleep, self.now = say, sleep, now
-        self.deadline, self.batch_limit = deadline, batch_limit
         self.log = log or (lambda event, **facts: None)
         self.on_written = on_written or (lambda step, folder: None)
-        self.written = {}                    # verdict file -> when its batch was written
 
     def write(self, step, instructions, items, agents=AGENTS):
-        """Write the step's batch files; return the paths of the verdict files to wait for."""
+        """Write the step's batch files; return the batches to wait for."""
         folder = os.path.join(self.folder, step)
         count = min(agents, len(items))
         if count:
@@ -380,12 +395,12 @@ class AgentTasks:
         waiting = []
         for n in range(count):
             batch = {"step": step, "instructions": instructions, "items": items[n::count]}
-            text = json.dumps(batch, ensure_ascii=False, indent=1, sort_keys=True)
-            name = "batch_%02d_%s" % (n + 1, hashlib.sha256(text.encode()).hexdigest()[:8])
+            name = "batch_%02d_%s" % (n + 1, hashlib.sha256(as_text(batch).encode()).hexdigest()[:8])
             with open(os.path.join(folder, name + ".json"), "w", encoding="utf-8") as f:
-                f.write(text)
-            waiting.append((os.path.join(folder, name + ".verdict.json"), batch["items"]))
-            self.written[waiting[-1][0]] = self.now()
+                f.write(as_text(batch))
+            waiting.append({"step": step, "instructions": instructions, "items": batch["items"],
+                            "name": name, "folder": folder, "replaced": 0, "size": 0,
+                            "since": self.now(), "paths": [os.path.join(folder, name + ".verdict.json")]})
         if waiting:
             self.say("Agent task %s: %d batch files in %s. For each batch_NN_X.json write "
                      "batch_NN_X.verdict.json: {\"verdicts\": [...]}." % (step, count, folder))
@@ -393,55 +408,83 @@ class AgentTasks:
         return waiting
 
     def verdicts(self, waiting, valid, refused_agents=None, missing=None, step=None):
-        """Pause until every batch has a verdict file with a valid verdict for each of its
-        items, or until the batch's time is up (the deadline, the batch limit); return the
-        verdicts by item id. With `refused_agents` (a set, maybe empty) every verdict file
-        must carry its "agent_id", and one in the set is refused. With `step`, each valid
-        verdict is kept per item. When the time is up, an item with no valid verdict gets
-        `missing(item)`, which is logged and not kept."""
+        """Pause until every batch has a valid verdict for each of its items; return the
+        verdicts by item id. A stalled batch is issued again for a fresh agent, up to
+        REPLACEMENTS times; after that an item with no valid verdict gets `missing(item)`,
+        which is logged and not kept. With `refused_agents` (a set, maybe empty) every verdict
+        file must carry its "agent_id", and one in the set is refused. With `step`, each
+        valid verdict is kept per item."""
         by_id, told = {}, set()
-        started = self.now()
+        for batch in waiting:                     # the watch starts with the wait
+            batch["since"] = self.now()
         while waiting:
             still = []
-            for path, items in waiting:
-                good, wrong, agent = read_batch(path, items, valid, refused_agents)
-                for item in items:
-                    if item["id"] in good and item["id"] not in by_id:
-                        by_id[item["id"]] = good[item["id"]]
-                        if step:
-                            self.keep(step, item, good[item["id"]], agent)
-                left = [item for item in items if item["id"] not in by_id]
-                late = self.late(path, started) if left else None
-                for item in left if late else []:
-                    by_id[item["id"]] = dict(self.missed(missing, item, step, path, late, wrong), id=item["id"])
-                if left and not late:
-                    still.append((path, items))
-                    if wrong and (path, wrong) not in told:
-                        told.add((path, wrong))
-                        self.say("%s: %s. Waiting for it to be corrected." % (path, wrong))
+            for batch in waiting:
+                wrong = None
+                for path in batch["paths"]:              # a replaced agent's late work counts too
+                    good, bad, agent = read_batch(path, batch["items"], valid, refused_agents)
+                    for item in batch["items"]:
+                        if item["id"] in good and item["id"] not in by_id:
+                            by_id[item["id"]] = good[item["id"]]
+                            if step:
+                                self.keep(step, item, good[item["id"]], agent)
+                    wrong = bad if path == batch["paths"][-1] else wrong
+                left = [item for item in batch["items"] if item["id"] not in by_id]
+                if not left:
+                    continue
+                if wrong and (batch["paths"][-1], wrong) not in told:
+                    told.add((batch["paths"][-1], wrong))
+                    self.say("%s: %s. Waiting for it to be corrected." % (batch["paths"][-1], wrong))
+                if not self.stalled(batch):
+                    still.append(batch)
+                elif batch["replaced"] < REPLACEMENTS:
+                    self.replace(batch, left)
+                    still.append(batch)
+                else:
+                    for item in left:
+                        by_id[item["id"]] = dict(self.missed(missing, item, batch, wrong), id=item["id"])
             waiting = still
             if waiting:
                 self.sleep(LOOK_EVERY)
         return by_id
 
-    def late(self, path, started):
-        """Why a batch's wait is over ("the bell", "the batch time limit"), or None while it
-        may go on. The batch's time counts from when it was written; for a batch written by
-        an earlier process, from the start of this wait."""
-        if self.deadline is not None and self.now() >= self.deadline:
-            return "the bell"
-        since = self.written.get(path, started)
-        if self.batch_limit is not None and self.now() - since >= self.batch_limit:
-            return "the batch time limit"
-        return None
+    def stalled(self, batch):
+        """Has the batch's verdict file not appeared or grown for STALL_SECONDS? The time
+        counts from when the wait for the batch started, it was issued again, or its file
+        last grew."""
+        size = sum(os.path.getsize(path) + 1 for path in batch["paths"] if os.path.exists(path))
+        if size > batch["size"]:
+            batch["size"], batch["since"] = size, self.now()
+        return self.now() - batch["since"] >= STALL_SECONDS
 
-    def missed(self, missing, item, step, path, late, wrong):
-        """The verdict of an item that got no valid verdict in time; logged and said."""
+    def replace(self, batch, left):
+        """Issue the batch again for a fresh agent: a new task file with the items that still
+        have no valid verdict. The stalled agent's verdict file stays and is still read."""
+        batch["replaced"] += 1
+        name = "%s_r%d" % (batch["name"], batch["replaced"])
+        task = os.path.join(batch["folder"], name + ".json")
+        with open(task, "w", encoding="utf-8") as f:
+            f.write(as_text({"step": batch["step"], "instructions": batch["instructions"], "items": left,
+                             "replaces": batch["name"] + ".json", "replacement": batch["replaced"]}))
+        batch["paths"].append(os.path.join(batch["folder"], name + ".verdict.json"))
+        batch["since"] = self.now()
+        self.log("agent stalled, replaced", step=batch["step"], batch=batch["name"], task=task,
+                 replacement=batch["replaced"], items=[item["id"] for item in left])
+        self.say("agent stalled, replaced: no verdict file appeared or grew for %d minutes for %s. "
+                 "Replacement %d of %d: a fresh agent takes the task file %s and writes %s."
+                 % (STALL_SECONDS // 60, batch["name"], batch["replaced"], REPLACEMENTS, task,
+                    batch["paths"][-1]))
+        self.on_written(batch["step"], batch["folder"])
+
+    def missed(self, missing, item, batch, wrong):
+        """The verdict of an item no agent checked, after every replacement; logged and said."""
+        why = "%s after %d replacements of a stalled agent" % (wrong or "no verdict file", REPLACEMENTS)
         if missing is None:
-            raise TimeoutError("%s: no valid verdict for item %s at %s" % (path, item["id"], late))
-        why = "%s at %s" % (wrong or "no verdict file", late)
-        self.log("agent verdict missing: the item is dropped", step=step, item=item["id"], batch=path, why=why)
-        self.say("%s: item %s has no valid verdict (%s). The run moves on without it." % (path, item["id"], why))
+            raise TimeoutError("%s: no valid verdict for item %s: %s" % (batch["name"], item["id"], why))
+        self.log("agent verdict missing: not checked", step=batch["step"], item=item["id"],
+                 batch=batch["name"], why=why)
+        self.say("%s %s: item %s is not checked (%s). The run moves on."
+                 % (batch["step"], batch["name"], item["id"], why))
         return missing(item)
 
     # ---- verdicts kept per item ----------------------------------------------------------

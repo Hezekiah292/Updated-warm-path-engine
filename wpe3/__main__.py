@@ -1,8 +1,8 @@
 """One command runs steps 1-11:
-python -m wpe3 run --investors FILE --budget N --bell ISO --batch-minutes N --out DIR --calls DIR
+python -m wpe3 run --investors FILE --budget N --bell ISO --out DIR --calls DIR
 --calls is the one folder of saved replies, the same for every run, so a saved reply is
-reused free and never sent twice whatever --out is. --batch-minutes is the time one batch of
-agent work may take; no wait for agents goes on after the bell.
+reused free and never sent twice whatever --out is. The bell ends new calls only: agent work
+goes on after it, and a stalled agent is replaced (agents.AgentTasks).
 python -m wpe3 supervise <the same arguments> starts that run and, when its process dies
 without finishing, starts it again with the same arguments, also after the bell (the engine
 makes no call after the bell, so the run can still finish its file). It stops after 3 deaths
@@ -11,9 +11,10 @@ signature (<out>/signed.json), the answers already given (<out>/answers.jsonl), 
 (<out>/spent.jsonl), the saved replies and the agent verdicts (<out>/agent_verdicts/) are
 reused.
 
-To start the supervisor again by itself when the machine or the session starts, the one line
-START_LINE below (also printed by "python -m wpe3 supervise --help") goes where start-up
-commands go: a crontab "@reboot" line, or the session's start command. This code installs
+To start the supervisor again by itself when the machine or the session starts, the file
+start_supervise.sh (next to this package) is the start-up command: it runs START_LINE below
+(also printed by "python -m wpe3 supervise --help"), once per --out folder. Its head holds
+the exact crontab "@reboot" line (CRON_LINE below). This code installs
 nothing. Started this way nobody can answer a question: a run that was signed before carries
 on up to the final gate and stops there with no file; the same command typed on a terminal
 then asks only the final gate and writes the file."""
@@ -35,8 +36,9 @@ from .monid import Budget, Client, Monid, OldCalls, Stops, Store
 
 ASK_LOCK = threading.Lock()
 START_LINE = ("cd /home/user/wpe3 && MONID_API_KEY=<key> nohup python -m wpe3 supervise --investors FILE "
-              "--budget N --bell ISO --batch-minutes N --out DIR --calls DIR "
+              "--budget N --bell ISO --out DIR --calls DIR "
               ">> DIR/supervise.log 2>&1 < /dev/null &")
+CRON_LINE = "@reboot MONID_API_KEY=<key> /home/user/wpe3/start_supervise.sh FILE N ISO DIR DIR"
 OLD_CALLS = "/home/user/wpe2-runs/root/clients/meridius/calls"     # the 8 Dec runs, read only
 
 
@@ -142,10 +144,8 @@ def remembered(ask, path, say):
 
 def run(investors_file, budget, bell, out, calls, ask=ask_on_terminal, monid=None, now=time.time,
         say=print, sleep=time.sleep, old_calls=OLD_CALLS, agents_hook=None,
-        fingerprint=code_fingerprint, restart=restart, batch_minutes=None):
-    """Steps 1-11. Returns the path of the final file, or None when the run stopped.
-    `batch_minutes` is the time one batch of agent work may take (None: only the bell ends a
-    wait for agents)."""
+        fingerprint=code_fingerprint, restart=restart):
+    """Steps 1-11. Returns the path of the final file, or None when the run stopped."""
     os.makedirs(out, exist_ok=True)
     ask = one_at_a_time(ask, threading.RLock())  # one question with its answer at a time
     say = one_at_a_time(say, threading.Lock())   # whole lines, and never waiting for an answer
@@ -187,8 +187,7 @@ def run(investors_file, budget, bell, out, calls, ask=ask_on_terminal, monid=Non
 
     spend = Budget(budget, sum(c for c in lines_of(spent_file) if isinstance(c, (int, float))), charged)
     client = Client(store, spend, Stops(log, CONTINUE_BY_DEFAULT), bell, monid or Monid(), now, log, sleep)
-    tasks = AgentTasks(out, say, sleep, agents_hook, now, bell,
-                       None if batch_minutes is None else batch_minutes * 60, log)
+    tasks = AgentTasks(out, say, sleep, agents_hook, now, log)     # the bell does not end agent work
     code = {"at start": signature["code"], "asked about": None}
     code_lock = threading.Lock()                 # every investor looks between its own steps
 
@@ -305,27 +304,17 @@ def bell_time(text):
     return when.timestamp()
 
 
-def minutes(text):
-    """A time limit in minutes: more than 0."""
-    value = float(text)
-    if not value > 0:
-        raise argparse.ArgumentTypeError("give a number of minutes above 0")
-    return value
-
-
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else list(argv)
     parser = argparse.ArgumentParser(prog="python -m wpe3")
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("run", "supervise"):
         command = commands.add_parser(name, epilog=None if name == "run" else (
-            "To start it by itself when the machine or the session starts (a crontab @reboot line, "
-            "or the session's start command): " + START_LINE))
+            "To start it by itself when the machine or the session starts, start_supervise.sh runs: "
+            + START_LINE + " The crontab line: " + CRON_LINE))
         command.add_argument("--investors", required=True)
         command.add_argument("--budget", required=True, type=float)
         command.add_argument("--bell", required=True, type=bell_time)
-        command.add_argument("--batch-minutes", required=True, type=minutes,
-                             help="the time one batch of agent work may take; no wait goes on after the bell")
         command.add_argument("--out", required=True)
         command.add_argument("--calls", required=True)
     args = parser.parse_args(argv)
@@ -333,7 +322,7 @@ def main(argv=None):
         sys.exit("MONID_API_KEY is not set.")
     if args.command == "supervise":
         sys.exit(supervise(argv[1:], args.calls))
-    run(args.investors, args.budget, args.bell, args.out, args.calls, batch_minutes=args.batch_minutes)
+    run(args.investors, args.budget, args.bell, args.out, args.calls)
 
 
 if __name__ == "__main__":

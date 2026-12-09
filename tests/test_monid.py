@@ -204,31 +204,108 @@ class SavedReplies(unittest.TestCase):
         self.assertEqual(c.logged, [{"event": "run list lookup failed: not sent again", "tool": "apify:/paid",
                                      "why": "OSError: the run list did not answer"}])
 
-    def test_the_run_lists_path_is_not_guessed_so_the_real_lookup_fails_and_nothing_is_sent_again(self):
-        self.assertIsNone(monid_module.RUN_LIST_PATH)
+    # ---- Monid's run list, as the Meridius run's saved requests and replies show it ----
+
+    def listing(self, pages, records, fail=()):
+        """A Monid whose run list has these pages and whose runs have these inputs."""
         asked = []
-        real = Monid(lambda method, path, payload=None: asked.append(path), sleep=lambda s: None)
-        with self.assertRaises(LookupError):
-            real.find_run("apify", "/paid", {"body": {}})
+
+        def request(method, path, payload=None):
+            asked.append((method, path))
+            if path in fail:
+                raise OSError("no answer")
+            if path.startswith("/v1/runs?"):
+                number = int(path.split("&cursor=c")[1]) if "&cursor=" in path else 0
+                page = {"items": pages[number]}
+                return dict(page, cursor="c%d" % (number + 1)) if number + 1 < len(pages) else page
+            return records[path[len("/v1/runs/"):]]
+        return Monid(request, sleep=lambda s: None), asked
+
+    def a_run(self, run_id, status="COMPLETED", provider="apify", endpoint="/paid", created="2026-12-08T10:00:00.000Z"):
+        return {"runId": run_id, "provider": provider, "endpoint": endpoint, "status": status, "createdAt": created}
+
+    def test_the_run_list_is_asked_as_the_meridius_run_asked_it_and_every_page_is_read(self):
+        self.assertEqual((monid_module.RUN_LIST_PATH, monid_module.RUN_LIST_PAGE), ("/v1/runs", 100))
+        pages = [[self.a_run("a")], [], [self.a_run("b", provider="other"), self.a_run("c", endpoint="/free")], [self.a_run("d")]]
+        records = {"a": {"runId": "a", "input": {"body": {"q": "other"}}},
+                   "d": {"runId": "d", "input": {"body": {"q": 1}, "queryParams": {}, "pathParams": None}}}
+        real, asked = self.listing(pages, records)
+        self.assertEqual(real.find_run("apify", "/paid", {"body": {"q": 1}}), "d")       # on the last page
+        self.assertEqual(asked[:4], [("GET", "/v1/runs?limit=100"), ("GET", "/v1/runs?limit=100&cursor=c1"),
+                                     ("GET", "/v1/runs?limit=100&cursor=c2"), ("GET", "/v1/runs?limit=100&cursor=c3")])
+        self.assertEqual(sorted(asked[4:]), [("GET", "/v1/runs/a"), ("GET", "/v1/runs/d")])  # same tool only
+        self.assertIsNone(real.find_run("apify", "/paid", {"body": {"q": 2}}))           # every page, every record
+        self.assertEqual(len(asked), 6 + 4)                  # the pages again; a run's input is asked for once
+
+    def test_a_completed_run_is_matched_first_then_the_newest(self):
+        pages = [[self.a_run("old", "FAILED", created="2026-12-08T09:00:00.000Z"),
+                  self.a_run("new", "FAILED", created="2026-12-08T11:00:00.000Z"),
+                  self.a_run("done", created="2026-12-08T08:00:00.000Z")]]
+        same = {"input": {"body": {"q": 1}}}
+        real, _ = self.listing(pages, {"old": same, "new": same, "done": same})
+        self.assertEqual(real.find_run("apify", "/paid", {"body": {"q": 1}}), "done")
+        real, _ = self.listing([pages[0][:2]], {"old": same, "new": same})
+        self.assertEqual(real.find_run("apify", "/paid", {"body": {"q": 1}}), "new")
+
+    def test_not_found_is_said_only_when_every_page_and_record_was_read_with_no_error(self):
+        pages = [[self.a_run("a")], [self.a_run("b")]]
+        records = {"a": {"input": {"body": {"q": "other"}}}, "b": {"input": {"body": {"q": "another"}}}}
+        wanted = ("apify", "/paid", {"body": {"q": 1}})
+        self.assertIsNone(self.listing(pages, records)[0].find_run(*wanted))
+        for fail in ("/v1/runs?limit=100", "/v1/runs?limit=100&cursor=c1", "/v1/runs/b"):
+            with self.assertRaises(OSError):                 # a page or a record that cannot be read
+                self.listing(pages, records, fail=[fail])[0].find_run(*wanted)
+        for broken in ([{"runs": []}], [["not a run"]], [[{"provider": "apify", "endpoint": "/paid"}]]):
+            real = Monid(lambda method, path, payload=None, broken=broken:
+                         broken[0] if isinstance(broken[0], dict) else {"items": broken[0]}, sleep=lambda s: None)
+            with self.assertRaises(LookupError):             # not the known form: no proof
+                real.find_run(*wanted)
+        with self.assertRaises(LookupError):                 # a record that states no input
+            self.listing(pages, dict(records, b={"runId": "b"}))[0].find_run(*wanted)
+        endless = Monid(lambda method, path, payload=None: {"items": [], "cursor": "same"}, sleep=lambda s: None)
+        with self.assertRaises(LookupError):                 # a list that does not end
+            endless.find_run(*wanted)
+
+    def test_a_failed_lookup_of_the_real_run_list_means_the_call_is_not_sent_again(self):
         folder = tempfile.mkdtemp()
         self.no_run_id(folder)
+        real, asked = self.listing([[self.a_run("a")], [self.a_run("b")]], {}, fail=["/v1/runs?limit=100&cursor=c1"])
+        c = client(real, folder=folder)
         with self.assertRaises(NoCall):
-            client(real, folder=folder).call(PAID, {"body": {}})
-        self.assertEqual(asked, [])
+            c.call(PAID, {"body": {}})
+        self.assertEqual([m for m, _ in asked], ["GET", "GET"])          # nothing was posted
+        self.assertEqual(c.logged[0]["event"], "run list lookup failed: not sent again")
 
-    def test_a_run_is_matched_in_the_run_list_by_provider_endpoint_and_exact_input(self):
-        listed = {"runs": [
-            {"runId": "a", "provider": "apify", "endpoint": "/paid", "input": {"body": {"q": "other"}}},
-            {"runId": "b", "provider": "other", "endpoint": "/paid", "input": {"body": {"q": 1}}},
-            {"runId": "c", "provider": "apify", "endpoint": "/paid", "status": "FAILED",
-             "input": {"body": {"q": 1}, "queryParams": {}, "pathParams": {}}},      # empty parts filled in
-            {"runId": "d", "provider": "apify", "endpoint": "/paid", "status": "COMPLETED", "input": {"body": {"q": 1}}}]}
-        asked = []
-        real = Monid(lambda method, path, payload=None: asked.append((method, path)) or listed, sleep=lambda s: None)
-        with mock.patch.object(monid_module, "RUN_LIST_PATH", "/the/list"):
-            self.assertEqual(real.find_run("apify", "/paid", {"body": {"q": 1}}), "d")       # the completed one first
-            self.assertIsNone(real.find_run("apify", "/paid", {"body": {"q": 2}}))
-        self.assertEqual(asked, [("GET", "/the/list")] * 2)
+    def test_the_lookup_waits_until_30_seconds_after_the_call_went_out(self):
+        self.assertEqual(monid_module.LOOKUP_WAIT, 30)
+        for sent_at, now, waited in ((None, 100, [30]), (100, 100, [30]), (100, 112, [18]), (100, 130, []), (100, 9000, [])):
+            folder, slept = tempfile.mkdtemp(), []
+            Store(folder).mark_sent(call_key(PAID, {"body": {}}), sent_at=sent_at)
+            fake = FakeMonid(runs=[("/paid", "", "run-9")], records={"run-9": {
+                "runId": "run-9", "status": "COMPLETED", "output": {"x": 9}, "cost": {"value": 0.5}}})
+            order = []
+            fake.find_run = lambda *a, slept=slept, order=order: order.append(list(slept)) or "run-9"
+            c = client(fake, folder=folder, now=lambda now=now: now, bell=10 ** 6, sleep=slept.append)
+            self.assertEqual(c.call(PAID, {"body": {}}).output, {"x": 9})
+            self.assertEqual((slept, order), (waited, [waited]), (sent_at, now))     # the pause is before the lookup
+
+    def test_a_send_with_no_answer_notes_when_it_went_out_and_is_looked_up_30_seconds_later(self):
+        clock = Clock()
+        fake = FakeMonid([("/paid", "", {"x": 1})], unanswered=["/paid"], list_fails=True)
+        c = client(fake, bell=10 ** 6, now=lambda: clock.now, sleep=clock.sleep)
+        with self.assertRaises(NoCall):
+            c.call(PAID, {"body": {}})
+        self.assertEqual((c.store.sent_at(call_key(PAID, {"body": {}})), clock.slept), (0, [30]))
+
+    def test_no_such_run_in_the_list_after_the_bell_is_not_sent_again(self):
+        folder = tempfile.mkdtemp()
+        self.no_run_id(folder)
+        fake = FakeMonid([("/paid", "", {"x": 3})])
+        c = client(fake, folder=folder, bell=10, now=lambda: 11)
+        with self.assertRaises(NoCall) as why:
+            c.call(PAID, {"body": {}})
+        self.assertIn("after the bell", str(why.exception))
+        self.assertEqual((fake.sent, c.resent, len(fake.looked_up)), ([], 0, 1))
 
     def test_a_request_with_no_answer_of_monids_own_is_sent_with_no_run_id_never_not_run(self):
         fake = FakeMonid([("/paid", "", {"x": 1})], unanswered=["/paid"], list_fails=True)
@@ -576,21 +653,33 @@ class MonidOverHttps(unittest.TestCase):
         self.assertEqual(c.logged[1], {"event": "Monid has not given the final record yet", "tool": "apify:/paid",
                                        "run": "r1", "why": "TimeoutError"})
 
-    def test_polling_stops_at_the_bell(self):
+    def test_a_call_that_is_out_is_polled_for_120_seconds_after_the_bell_then_no_more(self):
+        self.assertEqual(monid_module.BELL_GRACE, 120)
         clock, calls = Clock(), []
 
         def request(method, path, payload=None):
-            calls.append(method)
+            calls.append((method, clock.now))
             return {"runId": "r1", "status": "RUNNING"}
         real = Monid(request, sleep=clock.sleep)
         c = client(real, bell=10, now=lambda: clock.now, sleep=clock.sleep)
         with self.assertRaises(NoCall) as why:
             c.call(PAID, {"body": {}})
         self.assertIn("before the bell", str(why.exception))
-        self.assertEqual(calls.count("POST"), 1)
-        self.assertLessEqual(calls.count("GET"), 8)      # 2 s apart up to the bell at 10, then one ask of the record
-        self.assertLess(clock.now, 20)
+        self.assertEqual([m for m, _ in calls].count("POST"), 1)
+        polled = [at for m, at in calls if m == "GET"]
+        self.assertGreaterEqual(max(polled), 10 + 120 - 2)   # still asked through the grace after the bell
+        self.assertLessEqual(max(polled), 10 + 120 + 2)      # and not after it (but for the one ask of the record)
         self.assertEqual(c.budget.held, 0)
+
+    def test_a_reply_that_comes_in_the_grace_after_the_bell_is_saved_and_its_charge_counted(self):
+        clock = Clock()
+
+        def request(method, path, payload=None):
+            done = clock.now >= 100                          # 90 s after the bell
+            return {"runId": "r1", "status": "COMPLETED" if done else "RUNNING", "output": 9, "cost": {"value": 0.25}}
+        c = client(Monid(request, sleep=clock.sleep), bell=10, now=lambda: clock.now, sleep=clock.sleep)
+        reply = c.call(PAID, {"body": {}})
+        self.assertEqual((reply.output, c.budget.spent, c.store.get(reply.key)["output"]), (9, 0.25, 9))
 
     def test_a_runs_record_is_asked_for_once_even_after_the_bell(self):
         request, sent = self.requests({"status": "COMPLETED", "output": 7})

@@ -10,13 +10,18 @@ import urllib.error
 import urllib.request
 from collections import namedtuple
 
-from .people import dicts_in
 
 API = "https://api.monid.ai"
-# Monid's run list, for a call that went out and got no run id. Its path is in none of the
-# project's saved hints, and it is not guessed (rule 2): None until the user gives it. While
-# it is None the lookup fails, so such a call is not sent again (logged).
-RUN_LIST_PATH = None
+# Monid's run list, for a call that went out and got no run id. Path, paging and field names
+# are the ones of the Meridius run's saved requests and replies (user, 9 Dec):
+# GET /v1/runs?limit=100[&cursor=<cursor>] answers {"items": [...], "cursor": <the next page's
+# cursor, absent on the last page>}; an item has "runId", "provider", "endpoint", "status" and
+# "createdAt" and no "input"; a run's input is in its own record, GET /v1/runs/<runId>.
+RUN_LIST_PATH = "/v1/runs"
+RUN_LIST_PAGE = 100
+RUN_LIST_PAGES = 1000    # more pages than this: the lookup fails, so the call is not sent again
+LOOKUP_WAIT = 30         # seconds between a send with no run id and its lookup in the run list
+BELL_GRACE = 120         # seconds after the bell that calls already out are still polled
 OVERSPEND_OK = 5.0       # going over the budget is fine if the overspend is $5 or less
 STOP_AFTER = 20          # a call type is checked for its stop only after 20 calls
 REPEATS_OVER = 0.20      # more than 20% repeats stops the call type
@@ -57,7 +62,8 @@ class Monid:
 
     def __init__(self, request=None, sleep=time.sleep):
         self.request, self.sleep = request or _request, sleep
-        self.past_bell = lambda: False        # the client sets it: polling stops at the bell
+        self.past_bell = lambda: False        # the client sets it: polling stops after the bell
+        self.inputs = {}                      # run id -> the input in its record (never changes)
 
     def send(self, provider, endpoint, tool_input, on_run=lambda run_id: None):
         """Send one call and return its final reply. `on_run` gets the run's id as soon as
@@ -74,26 +80,49 @@ class Monid:
 
     def find_run(self, provider, endpoint, tool_input):
         """Look a call up in Monid's run list: the id of a run with the same provider,
-        endpoint and exact input (a COMPLETED one first), or None when the list has none.
-        Raises when the list cannot be asked."""
-        if RUN_LIST_PATH is None:
-            raise LookupError("the path of Monid's run list is not known")
-        same = [run for run in dicts_in(self.request("GET", RUN_LIST_PATH))
-                if run.get("runId") and run.get("provider") == provider and run.get("endpoint") == endpoint
-                and isinstance(run.get("input"), dict) and given(run["input"]) == given(tool_input)]
-        same.sort(key=lambda run: run.get("status") != "COMPLETED")
-        return same[0]["runId"] if same else None
+        endpoint and exact input (a COMPLETED one first, then the newest), or None when the
+        list has none. None is said only after every page was read and the record of every
+        run of this provider and endpoint was compared, all with no error; anything else
+        raises: a page or a record that cannot be read, or one not in the known form."""
+        runs, cursor, seen = [], None, set()
+        while True:
+            page = self.request("GET", "%s?limit=%d%s" % (RUN_LIST_PATH, RUN_LIST_PAGE,
+                                                        "&cursor=" + cursor if cursor else ""))
+            if not isinstance(page, dict) or not isinstance(page.get("items"), list):
+                raise LookupError("a page of Monid's run list has no \"items\" list")
+            for run in page["items"]:
+                if not isinstance(run, dict) or not isinstance(run.get("runId"), str) or not run["runId"]:
+                    raise LookupError("an item of Monid's run list has no \"runId\"")
+                if run.get("provider") == provider and run.get("endpoint") == endpoint:
+                    runs.append(run)
+            cursor = page.get("cursor")
+            if not cursor:
+                break                         # the last page: every page was read
+            if not isinstance(cursor, str) or cursor in seen or len(seen) >= RUN_LIST_PAGES:
+                raise LookupError("Monid's run list does not end")
+            seen.add(cursor)
+        runs.sort(key=lambda run: str(run.get("createdAt") or ""), reverse=True)
+        runs.sort(key=lambda run: run.get("status") != "COMPLETED")
+        for run in runs:
+            if run["runId"] not in self.inputs:
+                record = self.request("GET", "/v1/runs/" + run["runId"])
+                if not isinstance(record, dict) or not isinstance(record.get("input"), dict):
+                    raise LookupError("the record of run %s states no input" % run["runId"])
+                self.inputs[run["runId"]] = record["input"]
+            if given(self.inputs[run["runId"]]) == given(tool_input):
+                return run["runId"]
+        return None
 
     def _final(self, reply):
         """Poll until the run is final. Monid is asked at least once; after that the polling
-        stops at the bell, and after POLL_TIMES polls."""
+        stops BELL_GRACE seconds after the bell, and after POLL_TIMES polls."""
         polls = 0
         while reply.get("runId") and reply.get("status") not in FINAL:
             if polls == POLL_TIMES:
                 raise TimeoutError("the run did not finish")
             if polls:
                 if self.past_bell():
-                    raise TimeoutError("the run did not finish before the bell")
+                    raise TimeoutError("the run did not finish by %d s after the bell" % BELL_GRACE)
                 self.sleep(POLL_SECONDS)
             polls += 1
             try:
@@ -222,11 +251,12 @@ class Store:
             json.dump(saved, f, ensure_ascii=False)
         os.replace(self.path(key, "tmp"), self.path(key))
 
-    def mark_sent(self, key, run_id=None, resent=False):
-        """Note that the call went out, its run id once Monid gives one, and whether this is
-        the one re-send of a call that had no run id."""
+    def mark_sent(self, key, run_id=None, resent=False, sent_at=None):
+        """Note that the call went out and when, its run id once Monid gives one, and whether
+        this is the one re-send of a call that had no run id."""
+        marker = {"runId": run_id, "resent": resent, "sentAt": sent_at}
         with open(self.path(key, "sent.tmp"), "w", encoding="utf-8") as f:
-            json.dump({"runId": run_id, "resent": resent}, f)
+            json.dump(marker, f)
         os.replace(self.path(key, "sent.tmp"), self.path(key, "sent"))   # never a half-written file
 
     def unmark_sent(self, key):
@@ -240,13 +270,22 @@ class Store:
         except (FileNotFoundError, ValueError):
             return self.old.run_id.get(key) if self.old else None
 
-    def resent_before(self, key):
-        """Was this call already sent again once for having no run id?"""
+    def marker(self, key):
         try:
             with open(self.path(key, "sent"), encoding="utf-8") as f:
-                return bool(json.load(f).get("resent"))
+                found = json.load(f)
         except (FileNotFoundError, ValueError):
-            return False
+            return {}
+        return found if isinstance(found, dict) else {}
+
+    def resent_before(self, key):
+        """Was this call already sent again once for having no run id?"""
+        return bool(self.marker(key).get("resent"))
+
+    def sent_at(self, key):
+        """When the call last went out; None when the marker does not say."""
+        when = self.marker(key).get("sentAt")
+        return when if isinstance(when, (int, float)) else None
 
     def sent_before(self, key):
         return os.path.exists(self.path(key, "sent"))
@@ -381,7 +420,7 @@ class Client:
         self.log = log or (lambda event, **facts: None)
         self.resent = 0              # calls sent again: no charge, or not in Monid's run list
         self.again = set()           # keys sent again once after the run list had no such run
-        monid.past_bell = lambda: now() >= bell      # polling Monid stops at the bell
+        monid.past_bell = lambda: now() >= bell + BELL_GRACE     # calls already out: 120 s more
         self.in_flight = {}          # key -> Event, for a call that is out right now
         self.lock = threading.Lock()
 
@@ -434,12 +473,12 @@ class Client:
             while True:
                 if self.now() >= self.bell:       # the bell rang while this call waited
                     raise NoCall("bell: no new calls")
-                resent = key in self.again
-                self.store.mark_sent(key, resent=resent)
+                resent, sent_at = key in self.again, self.now()
+                self.store.mark_sent(key, resent=resent, sent_at=sent_at)
                 try:
                     reply = self.monid.send(
                         tool.provider, tool.endpoint, tool_input,
-                        on_run=lambda run_id: self.store.mark_sent(key, run_id, resent))
+                        on_run=lambda run_id: self.store.mark_sent(key, run_id, resent, sent_at))
                 except (RateLimited, Refused):
                     self.store.unmark_sent(key)   # Monid did not run it
                     raise
@@ -495,8 +534,14 @@ class Client:
 
     def listed_run(self, key, tool, tool_input):
         """A call with a sent marker and no run id is looked up in Monid's run list (user,
-        9 Dec). A matching run: its id, kept with the marker. No match: the call is sent again
-        once (None), never a second time. The lookup fails: the call is not sent again."""
+        9 Dec), LOOKUP_WAIT seconds after it went out, so that Monid has listed it. A matching
+        run: its id, kept with the marker. No match, after every page was read with no error:
+        the call is sent again once (None), never a second time, and never after the bell.
+        The lookup fails: the call is not sent again."""
+        sent_at = self.store.sent_at(key)
+        wait = LOOKUP_WAIT if sent_at is None else sent_at + LOOKUP_WAIT - self.now()
+        if wait > 0:
+            self.sleep(min(wait, LOOKUP_WAIT))
         try:
             run_id = self.monid.find_run(tool.provider, tool.endpoint, tool_input)
         except Exception as error:
@@ -507,11 +552,14 @@ class Client:
         again = key in self.again or self.store.resent_before(key)
         if run_id:
             self.log("run found in Monid's run list", tool=tool_id(tool), run=run_id)
-            self.store.mark_sent(key, run_id, again)
+            self.store.mark_sent(key, run_id, again, sent_at)
             return run_id
         if again:
             raise NoCall("sent again once already, and Monid's run list has no such run: "
                          "not sent again")
+        if self.now() >= self.bell:
+            raise NoCall("bell: Monid's run list has no such run, and no call is sent again "
+                         "after the bell")
         with self.lock:
             self.again.add(key)
             self.resent += 1
