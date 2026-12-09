@@ -20,8 +20,11 @@ NAME_REVIEW = (
     'quote (keep), "reason": why (delete)}. An item of kind "reply" is the full text of one '
     "reply: pull from it the names of the real people tied to the investor yourself, each as it "
     "is written in the reply and each with an exact quote copied from one field of the reply. "
+    "Also pull, for a reply about one of the investor's profile entries (entry), the people "
+    'the entry is about, dedicated to or published by (tie "subject"), and who gave, judged or '
+    'funded the award or fellowship (tie "award"). '
     'Never the investor, never a guess. Verdict: {"id", "names": [{"name", "quote", "tie": '
-    '"author", "inventor", "cofounder" or "team", "company": the company as the reply writes '
+    '"author", "inventor", "cofounder", "team", "subject" or "award", "company": the company as the reply writes '
     "it (cofounder or team)}]}; an empty list when the reply names nobody. For a co-author or "
     "co-inventor, in both kinds of item, go deep on the actual authoring and add to the verdict, "
     'each copied from the reply text: "title" (the paper or patent title), "journal" and "year" '
@@ -47,7 +50,7 @@ DEEP_CHECK = (
     "REMOVE_LINK (the tie is real but the link is wrong or unproven) or KEEP, with a quote "
     'copied from the raw files. Verdict per item: {"id", "verdict": "DROP_ROW", "REMOVE_LINK" '
     'or "KEEP", "quote"}.')
-TIES = ("author", "inventor", "cofounder", "team")
+TIES = ("author", "inventor", "cofounder", "team", "subject", "award")
 
 
 def review_verdict(v, item):

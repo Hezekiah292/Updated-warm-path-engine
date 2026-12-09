@@ -53,6 +53,8 @@ def missing_part(p):
         return None if p.get("quote", "").strip() else "no quote"
     if p["type"] in ("paper", "patent"):
         return None if p.get("title", "").strip() else "no title"
+    if p["type"] == "entry":
+        return None if p.get("title", "").strip() and p.get("quote", "").strip() else "no title or quote"
     return None if p.get("role") and p.get("company") else "no role or company"
 
 
@@ -79,6 +81,8 @@ def hook(p):
         return "Co-authored '%s'%s%s" % (p["title"], _brackets(p["journal"], p["year"]), _part(p))
     if p["type"] == "patent":
         return "Co-inventor on '%s'%s%s" % (p["title"], _brackets(p["number"]), _part(p))
+    if p["type"] == "entry":
+        return " ".join(p["quote"].split())
     return "%s at %s with %s" % (p["role"], p["company"], p["investor"])
 
 
@@ -95,6 +99,8 @@ def opener(p):
     if p["type"] == "patent":
         return "I saw you are a co-inventor on '%s'%s with %s" % (
             p["title"], _brackets(p["number"]), investor)
+    if p["type"] == "entry":
+        return "I saw your tie to %s's %s '%s'" % (investor, p["entry_kind"], p["title"])
     if p["role"] == "Co-founder":
         return "I saw you co-founded %s with %s" % (p["company"], investor)
     return "I saw you were on the team at %s with %s" % (p["company"], investor)

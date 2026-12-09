@@ -27,7 +27,8 @@ LINKED_STOP = 30         # 30 linked per investor stops link-finding for that in
 FEW_WARM_PATHS = 9       # investors with 9 or fewer warm paths get the other sources
 ENTRY_WORD = {"paper": "publication", "patent": "patent", "project": "project", "award": "award"}
 AI_MODE_QUESTION = ('Who are the people involved in the {kind} {title} with {name}? List '
-                    "co-authors, co-inventors, collaborators, or who gave the award, with full names.")
+                    "co-authors, co-inventors, collaborators, the people it is about or dedicated to, who "
+                    "published it, who gave, judged or funded the award, with full names.{about}")
 SOURCE_TYPE = {"author": "paper", "inventor": "patent", "cofounder": "company", "team": "company"}
 ROLE = {"cofounder": "Co-founder", "team": "Team member"}
 
@@ -184,12 +185,21 @@ class Engine:
     def entry_people(self, inv, entry):
         """The people behind one paper, patent, project or award: four searches at once."""
         title, name = no_quotes(entry["title"]), inv["name"]      # searches are never in quotes
-        question = AI_MODE_QUESTION.format(kind=ENTRY_WORD[entry["kind"]], title=title, name=name)
+        about = no_quotes(entry.get("about", ""))
+        about = about if len(about) <= 200 else about[:200].rsplit(" ", 1)[0]
+        question = AI_MODE_QUESTION.format(kind=ENTRY_WORD[entry["kind"]], title=title, name=name,
+                                           about=" " + about if about else "")
         searches = [(GOOGLE, {"body": {"query": title + " " + name}}),
                     (AI_OVERVIEW, {"body": {"prompt": title + " " + name}}),
                     (AI_MODE, {"queryParams": {"q": question}}),
                     (DUCKDUCKGO, {"queryParams": {"q": title, "m": 20}})]
-        return together(at_once([lambda s=s: self.search(inv, s[0], s[1], entry) for s in searches]))
+        finds = at_once([lambda s=s: self.search(inv, s[0], s[1], entry) for s in searches])
+        pages = sorted({link for f in finds for link in f["pages"]})
+        read = at_once([lambda link=link: self.search(inv, PAGE, {"body": {"url": link}}, entry)
+                        for link in pages])
+        for f in finds + read:
+            f["pages"] = []                      # step 3 pages are read here, once
+        return together(finds + read)
 
     def search(self, inv, tool, tool_input, entry=None):
         """One search or page read. Its find: the people code reads from the reply's author,
@@ -208,11 +218,18 @@ class Engine:
                 self.drop(p, why_not)
         self.counted(tool, reply, len(found), self.repeats(inv, found))
         return {"people": found, "replies": [(reply.key, entry)],
-                "pages": people.page_links(reply.output, inv["name"])}
+                "pages": people.page_links(reply.output, inv["name"],
+                                           entry["title"] if entry and tool != PAGE else "")
+                         if tool != PAGE else []}
 
     def facts(self, hit, entry):
         """(what the outreach template for this source type needs, None), or (None, why) when
         the reply does not give it. Nothing is filled in from elsewhere."""
+        if hit["field"] in ("subject", "award"):
+            if not entry:
+                return None, "a %s tie with no profile entry for the outreach template" % hit["field"]
+            return {"type": "entry", "entry_kind": entry["kind"], "title": entry["title"],
+                    "tie": hit["field"]}, None
         kind = SOURCE_TYPE[hit["field"]]
         if kind == "company":
             if not hit["company"]:
@@ -289,7 +306,7 @@ class Engine:
                 if not facts:
                     self.drop(p, why_not)
                     continue
-                p.update(facts, domain="", tie_quote=said["quote"])
+                p.update(facts, domain="", tie_quote=said["quote"], quote=said["quote"])
                 if self.authoring(p, said):
                     pulled[n].append(p)
         return pulled

@@ -43,7 +43,7 @@ class Step3People(unittest.TestCase):
     def test_entries_are_papers_patents_projects_and_awards(self):
         found = people.entries(PROFILE)
         self.assertEqual([e["kind"] for e in found], ["paper", "patent", "project", "award"])
-        self.assertEqual(found[0], {"kind": "paper", "title": "Paper X", "journal": "Journal Y",
+        self.assertEqual(found[0], {"kind": "paper", "title": "Paper X", "about": "", "journal": "Journal Y",
                                     "year": "2019", "number": ""})
         self.assertEqual(found[1]["number"], "US 8600826")
 

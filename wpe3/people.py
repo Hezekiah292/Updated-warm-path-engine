@@ -21,6 +21,7 @@ LABELS = re.compile(
 LABEL_FIELD = {"author": "author", "invent": "inventor", "team": "team"}
 COFOUNDED = re.compile(r"(?i)\bco-?founded\s+(?:([^.,;\n]{1,60}?)\s+)?with\s+([^;\n]{3,200})")
 CAPITAL_WORDS = re.compile(r"(?:[^\W\d_a-z][\w.'’-]*)(?:\s+[^\W\d_a-z][\w.'’-]*)*")
+ABOUT_KEYS = ("issuer", "issuedBy", "associatedWith", "description")   # what an entry says of itself
 ENTRY_KINDS = {"publications": "paper", "patents": "patent", "projects": "project",
                "honorsAndAwards": "award"}
 
@@ -112,7 +113,9 @@ def entries(profile):
                 continue
             published = item.get("publishedAt") if isinstance(item.get("publishedAt"), str) else ""
             date = item.get("publishedDate") if isinstance(item.get("publishedDate"), dict) else {}
-            found.append({"kind": kind, "title": item["title"].strip(),
+            about = [item[k].strip() for k in ABOUT_KEYS if isinstance(item.get(k), str)
+                     and item[k].strip() and not item[k].strip().startswith("http")]
+            found.append({"kind": kind, "title": item["title"].strip(), "about": " ".join(about),
                           "journal": published.split("·")[0].strip(),
                           "year": str(date.get("year") or ""),
                           "number": str(item.get("number") or "")})
@@ -208,9 +211,13 @@ def _split(text):
 
 # ---- step 7: the pages to read -----------------------------------------------------------
 
-def page_links(output, investor):
-    """The links of the search hits that name the investor: a result item with a link whose
-    own text holds every word of the investor's name."""
+def page_links(output, investor, title=""):
+    """The links of the search hits that name the investor, or (with a title) the hits whose
+    own text holds every word of the profile entry's title."""
+    if title:
+        words = {w for w in re.findall(r"[^\W\d_]+", norm(title)) if len(w) > 3}
+        if len(words) < 3:
+            return []                            # too short a title to tell its pages apart
     parts = [w for w in re.findall(r"[^\W\d_]+", norm(investor)) if len(w) > 1]
     found = []
     for d in dicts_in(output):
@@ -218,6 +225,7 @@ def page_links(output, investor):
                      if isinstance(d.get(k), str) and d[k].startswith("http")), None)
         text = " ".join(v for v in d.values() if isinstance(v, str))
         said = set(re.findall(r"[^\W\d_]+", norm(text.replace(link or "", ""))))
-        if link and parts and all(w in said for w in parts) and link not in found:
+        hit = (len(words & said) * 10 >= len(words) * 7) if title else (parts and all(w in said for w in parts))
+        if link and hit and link not in found:
             found.append(link)
     return found
