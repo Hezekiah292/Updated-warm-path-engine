@@ -3,6 +3,7 @@ import json
 import os
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -11,7 +12,7 @@ from openpyxl import load_workbook
 from tests.fake import FakeAgents, FakeMonid, answers
 from wpe3 import __main__ as cli
 from wpe3 import engine as engine_module
-from wpe3.monid import Tool
+from wpe3.monid import Tool, call_key
 
 PAUL = {"name": "Paul Kudlow", "firm": "TrendMD", "linkedin": "https://www.linkedin.com/in/paulkudlow"}
 BOB = {"name": "Bob Stone", "firm": "Stone Bio", "linkedin": "https://www.linkedin.com/in/bobstone"}
@@ -67,8 +68,8 @@ def routes():
 class SlowPaul(FakeMonid):
     """Paul's own profile call does not return until it is released (or 5 seconds pass)."""
 
-    def __init__(self, routes):
-        super().__init__(routes)
+    def __init__(self, routes, **more):
+        super().__init__(routes, **more)
         self.release, self.returned = threading.Event(), []
 
     def send(self, provider, endpoint, tool_input, on_run=lambda run_id: None):
@@ -228,6 +229,65 @@ class Run(unittest.TestCase):
         self.assertEqual({r[2] for r in self.sheet(path) if r[0] == "Bob Stone"}, {"Ann Lee"})
         self.assertEqual(len([r for r in self.sheet(path) if r[0] == "Paul Kudlow"]), 4)
 
+    def test_nothing_lands_between_an_investors_names_and_exclusions_questions(self):
+        self.write([PAUL, BOB])
+        fake, between, numbers = SlowPaul(two_investors()), [], engine_module.Engine.numbers
+
+        def slow_numbers(engine, question, *rest):
+            if "exclusions for Bob Stone" in question:
+                time.sleep(0.3)                              # time for Paul to speak, if he could
+            return numbers(engine, question, *rest)
+
+        def ask(question):
+            if "Names to approve for Bob Stone" in question:
+                fake.release.set()                           # Paul goes on to his agent task and questions
+            if "Wealth and fame exclusions for Bob Stone" in question:
+                between.extend(self.said + self.ask_all.asked[2:])
+            return self.ask_all(question)
+        self.ask_all = answers(**YES)
+        with mock.patch.object(engine_module.Engine, "numbers", slow_numbers):
+            self.run_engine(fake, ask=ask)
+        self.assertEqual(between, [])                        # after "Sign?" and Bob's names: nothing said or asked
+        self.assertTrue(any("Agent task step4_names_1" in line for line in self.said))
+        self.assertTrue(any("Wealth and fame exclusions for Paul Kudlow" in q for q in self.ask_all.asked))
+
+    def test_an_investors_error_is_logged_and_the_other_investors_finish(self):
+        agents = FakeAgents(REVIEW, SEARCHES)
+
+        def hook(step, folder):
+            if step in ("step4_names_1", "step7_searches_2"):
+                raise RuntimeError("no agents for " + step)
+            agents(step, folder)
+        self.write([PAUL, BOB, dict(BOB, name="Cy Young", linkedin="https://www.linkedin.com/in/cyyoung")])
+        fake = FakeMonid(two_investors() + [(PROFILE, "cyyoung", anyapi_profile("Cy", "Young")),
+                                            (HARVEST, '"firstName": "Cy"', full_profile(("Di Park",), (), "cyyoung"))])
+        with self.assertRaises(RuntimeError):
+            self.run_engine(fake, agents=hook)
+        errors = {e["investor"]: e["error"] for e in self.log() if e["event"] == "investor stopped by an error"}
+        self.assertEqual(errors, {"Paul Kudlow": "RuntimeError('no agents for step4_names_1')",
+                                  "Bob Stone": "RuntimeError('no agents for step7_searches_2')"})
+        self.assertIn("step8_names_3", agents.items)         # the third investor went through all its steps
+
+    def test_the_agents_of_a_step_are_20_in_all_over_the_investors_running_at_once(self):
+        many = routes()
+        many[2] = (GOOGLE, "Paper X Paul Kudlow", {"title": "Paper X", "authors": ["Ada %d Byron" % n for n in range(30)]})
+        batches = lambda: len([n for n in os.listdir(os.path.join(self.out, "agent_tasks", "step4_names_1"))
+                               if not n.endswith(".verdict.json")])
+        self.run_engine(FakeMonid(many))
+        self.assertEqual(batches(), 20)                      # one investor: 20 agents
+        self.out, self.calls = tempfile.mkdtemp(), tempfile.mkdtemp()
+        self.investors = os.path.join(self.out, "investors.json")
+        self.write([PAUL, BOB, dict(BOB, name="Cy Young", linkedin="https://www.linkedin.com/in/cyyoung")])
+        self.run_engine(FakeMonid(many))
+        self.assertEqual(batches(), 6)                       # three investors: 20 // 3 each
+
+    def test_step_5_logs_how_many_saved_replies_it_read(self):
+        self.run_engine(FakeMonid(routes()))
+        read = [e for e in self.log() if e["event"] == "step 5 read saved replies"]
+        self.assertEqual([e["investor"] for e in read], ["Paul Kudlow"] * 2)      # after step 4, after step 8
+        self.assertEqual(read[0]["replies"], 2 + 4)          # the two profile replies and the entry's four searches
+        self.assertGreater(read[1]["replies"], read[0]["replies"])
+
     def test_each_investor_has_its_own_agent_folders_and_its_own_approval_questions(self):
         self.write([PAUL, BOB])
         self.run_engine(FakeMonid(two_investors()))
@@ -238,14 +298,14 @@ class Run(unittest.TestCase):
         self.assertEqual({i["investor"] for i in self.agents.items["step8_names_2"]}, {"Bob Stone"})
         self.assertEqual(self.agents.items["step7_searches_2"],
                          [{"id": "i1", "investor": "Bob Stone", "firm": "Stone Bio", "linkedin": BOB["linkedin"]}])
-        asked = [q for q in self.ask.asked if "stopped" not in q]
+        asked = self.ask.asked
         approvals = [n for n, q in enumerate(asked) if "Names to approve" in q]
         self.assertEqual(len(approvals), 3)                  # Paul's steps 4 and 8, Bob's step 4
         for n in approvals:                                  # one investor's names, then their exclusions
             investor = asked[n].splitlines()[0][len("Names to approve for "):-1]
             self.assertIn(investor, ("Paul Kudlow", "Bob Stone"))
             self.assertTrue(all(", for %s (" % investor in line for line in asked[n].splitlines()[1:-1]))
-            self.assertIn("Wealth and fame", asked[n + 1])
+            self.assertIn("Wealth and fame exclusions for %s " % investor, asked[n + 1])
 
 
     def test_a_recommendations_own_link_is_kept_as_is_with_no_review_and_never_paid_for(self):
@@ -688,6 +748,30 @@ class Run(unittest.TestCase):
         self.assertEqual(len(asked), 1)                      # asked once, whoever looks
         self.assertIn("Not lost: the 1 calls in flight (after the restart Monid is asked for each one's reply by "
                       "its run id", asked[0])                # Paul's profile call, out while Bob is between steps
+
+    def test_what_would_be_lost_is_shown_again_when_it_changed_before_the_restart(self):
+        self.write([PAUL, BOB])
+        fake, looks, restarts = SlowPaul(two_investors(), charges={PROFILE: 0.5}), [], []
+
+        def ask(question):
+            if "code changed" in question and not fake.returned:
+                fake.release.set()                           # while the user answers, Paul's call returns
+                for _ in range(500):
+                    if os.path.exists(pauls_reply):
+                        break
+                    time.sleep(0.01)
+            return self.ask_all(question)
+        self.ask_all = answers(**dict({"code changed": "Approve"}, **YES))
+        pauls_reply = os.path.join(self.calls, call_key(engine_module.PROFILE, {"body": {"url": PAUL["linkedin"]}}) + ".json")
+        self.run_engine(fake, ask=ask, restart=lambda: restarts.append(self.ask_all.asked[-1]),
+                        fingerprint=lambda: "changed code" if looks.append(1) or len(looks) > 1 else "code at start")
+        asked = [q for q in self.ask_all.asked if "code changed" in q]
+        self.assertIn("($0.50 spent)", asked[0])             # Bob's profile call; Paul's is out
+        self.assertIn("the 1 calls in flight", asked[0])
+        self.assertGreater(len(asked), 1)                    # not restarted on what was shown before
+        self.assertIn("($1.00 spent)", asked[1])
+        self.assertEqual(len(restarts), 1)
+        self.assertEqual(restarts[0], asked[-1])             # restarted on the last thing shown, unchanged
 
     def test_any_other_answer_keeps_the_code_frozen_and_is_asked_once(self):
         restarts = []

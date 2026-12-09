@@ -61,7 +61,7 @@ def together(finds):
 
 class Engine:
     def __init__(self, client, store, index, tasks, ask, log, sleep=time.sleep,
-                 between_steps=lambda: None):
+                 between_steps=lambda: None, terminal=None):
         self.client, self.store, self.index, self.tasks = client, store, index, tasks
         self.ask, self.log, self.sleep = ask, log, sleep
         self.between_steps = between_steps       # where a mid-run code change may be applied
@@ -70,13 +70,24 @@ class Engine:
         self.approved = 0                        # names the user has approved so far
         self.indexed = set()                     # the replies step 5 has read
         self.lock = threading.Lock()
-        self.asking = threading.Lock()           # one investor's approval questions at a time
+        self.terminal = terminal or threading.RLock()    # held over one investor's two questions
+        self.agents = agents.AGENTS              # the agents one investor's step is split over
 
     def run(self, rows):
         """Steps 2-8, every investor at once; returns all the approved people."""
         investors = [dict(row, seen=set(), linked=0, people=[]) for row in rows]
-        at_once([lambda n=n, inv=inv: self.steps(inv, n) for n, inv in enumerate(investors, 1)])
+        self.agents = max(1, agents.AGENTS // len(investors))    # 20 in all, the investors at once
+        at_once([lambda n=n, inv=inv: self.logged_steps(inv, n) for n, inv in enumerate(investors, 1)])
         return [p for inv in investors for p in inv["people"]]
+
+    def logged_steps(self, inv, n):
+        """An investor's error is logged at once; the other investors finish, then run() raises
+        the first error."""
+        try:
+            self.steps(inv, n)
+        except BaseException as error:
+            self.log("investor stopped by an error", investor=inv["name"], error=repr(error))
+            raise
 
     def steps(self, inv, n):
         """Steps 2-8 for one investor, the n-th: each step starts as soon as this investor's
@@ -301,7 +312,8 @@ class Engine:
                  "investor_linkedin": inv["linkedin"],
                  "entry": entry["title"] if entry else "", "reply_text": self.store.text(key),
                  "reply_file": self.store.path(key)} for i, (key, entry) in enumerate(texts, 1)]
-        verdicts = self.tasks.ask(step, agents.NAME_REVIEW, items + full, agents.review_verdict)
+        verdicts = self.tasks.ask(step, agents.NAME_REVIEW, items + full, agents.review_verdict,
+                                  self.agents)
         for item, p in zip(items, to_review):
             verdict = verdicts[item["id"]]
             if verdict["verdict"] == "delete":
@@ -341,20 +353,21 @@ class Engine:
 
     def user_approval(self, inv, listed):
         """The user approves or deletes one investor's names, and names the wealth and fame
-        exclusions among them: the two questions of one investor are asked together, never
-        mixed with another investor's. Returns the ids of the approved people."""
+        exclusions among them: the terminal is held over the two questions, so nothing else
+        is asked or printed between them. Returns the ids of the approved people."""
         if not listed:
             return set()
         lines = ["Names to approve for %s:" % inv["name"]]
         lines += ["%3d. %s, for %s (%s)" % (i, p["name"], p["investor"], p["type"])
                   for i, p in enumerate(listed, 1)]
-        with self.asking:
+        with self.terminal:
             deleted = self.numbers("\n".join(
                 lines + ['Answer "approve", or "delete" and the numbers to delete (delete 2,5):']),
                 "approve", "delete", len(listed))
             excluded = None if deleted is None else self.numbers(
-                "Wealth and fame exclusions (e.g. Sergey Brin, Paul Allen): which of these names do "
-                'you exclude? Answer "none", or "exclude" and the numbers (exclude 3,8):',
+                "Wealth and fame exclusions for %s (e.g. Sergey Brin, Paul Allen): which of these "
+                'names do you exclude? Answer "none", or "exclude" and the numbers (exclude 3,8):'
+                % inv["name"],
                 "none", "exclude", len(listed))
         approved = set()
         for i, p in enumerate(listed, 1):
@@ -385,6 +398,8 @@ class Engine:
     def find_links(self, inv, found):
         with self.lock:                                   # links the replies gave themselves
             inv["linked"] += sum(1 for p in found if p["link"])
+            read = len(self.indexed)                      # the replies saved so far, no later ones
+        self.log("step 5 read saved replies", investor=inv["name"], replies=read)
         for p in found:                                   # step 5: the raw files, free
             if inv["linked"] >= LINKED_STOP:
                 break

@@ -4,6 +4,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 from tests.fake import FakeMonid, answers
 from wpe3.monid import (Budget, Client, Monid, NoCall, OldCalls, RateLimited, Refused, Stops, Store, Tool,
@@ -52,6 +53,23 @@ class SavedReplies(unittest.TestCase):
         c.call(PAID, {"body": {"q": "a "}})
         c.call(FREE, {"body": {"q": "a"}})
         self.assertEqual(len(fake.sent), 3)
+
+    def test_the_sent_note_is_written_whole_or_not_at_all(self):
+        store = Store(tempfile.mkdtemp())
+        store.mark_sent("k", "run-1")
+        with mock.patch("json.dump", side_effect=lambda data, f: f.write('{"runId"') and 1 / 0):
+            with self.assertRaises(ZeroDivisionError):
+                store.mark_sent("k", "run-2")                # stopped in the middle of the write
+        self.assertEqual(store.open_run("k"), "run-1")
+
+    def test_only_calls_really_sent_with_no_reply_yet_are_out(self):
+        fake = FakeMonid(charges={"/paid": 1.0})
+        c = client(fake)
+        c.call(PAID, {"body": {"q": "reused"}})
+        for key in ("out", "waiting", call_key(PAID, {"body": {"q": "reused"}})):
+            c.in_flight[key] = threading.Event()
+        c.store.mark_sent("out", "run-1")
+        self.assertEqual(c.at_stake(), (1.0, 1))             # the spend, and the one call that is out
 
     def out_with_no_reply(self, folder):
         """A call that went out, got its run id, and never got its reply."""

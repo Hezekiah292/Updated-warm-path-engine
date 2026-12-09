@@ -178,8 +178,9 @@ class Store:
 
     def mark_sent(self, key, run_id=None):
         """Note that the call went out, and its run id once Monid gives one."""
-        with open(self.path(key, "sent"), "w", encoding="utf-8") as f:
+        with open(self.path(key, "sent.tmp"), "w", encoding="utf-8") as f:
             json.dump({"runId": run_id}, f)
+        os.replace(self.path(key, "sent.tmp"), self.path(key, "sent"))   # never a half-written file
 
     def unmark_sent(self, key):
         os.remove(self.path(key, "sent"))
@@ -346,6 +347,14 @@ class Client:
         finally:
             with self.lock:
                 self.in_flight.pop(key).set()
+
+    def at_stake(self):
+        """The real spend, and how many calls are really out: sent, with no saved reply yet.
+        A call that reuses a saved reply or still waits to be sent is not out."""
+        with self.lock:
+            out = sum(1 for key in self.in_flight if self.store.sent_before(key)
+                      and not os.path.exists(self.store.path(key)))
+            return self.budget.spent, out
 
     def _call(self, key, tool, tool_input):
         saved = self.store.get(key)

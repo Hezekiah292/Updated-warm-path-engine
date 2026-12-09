@@ -31,6 +31,13 @@ def ask_on_terminal(question):
             return ""
 
 
+def one_at_a_time(speak, lock):
+    def locked(text):
+        with lock:
+            return speak(text)
+    return locked
+
+
 def load_investors(path):
     """Step 1: refuse names with titles, extra links or empty fields."""
     with open(path, encoding="utf-8") as f:
@@ -64,6 +71,8 @@ def run(investors_file, budget, bell, out, calls, ask=ask_on_terminal, monid=Non
         fingerprint=code_fingerprint, restart=restart):
     """Steps 1-11. Returns the path of the final file, or None when the run stopped."""
     os.makedirs(out, exist_ok=True)
+    terminal = threading.RLock()                 # one question with its answer, or one line, at a time
+    ask, say = one_at_a_time(ask, terminal), one_at_a_time(say, terminal)
     investors, refused = load_investors(investors_file)                       # step 1
     for r in refused:
         say("Refused: %s (%s)" % (r["row"].get("name") or "no name", r["refused"]))
@@ -97,28 +106,34 @@ def run(investors_file, budget, bell, out, calls, ask=ask_on_terminal, monid=Non
         """The code is frozen during a run. A change is applied only after the user types
         "Approve", once shown exactly which data would be lost; otherwise it applies next run.
         An approved change restarts the whole run: the budget is signed again, the spend
-        counts from $0 and the saved replies are reused."""
+        counts from $0 and the saved replies are reused. When the spend or the calls that are
+        out changed while the user answered, the user is shown the new ones and asked again."""
         with code_lock:
             current = fingerprint()
             if current in (code["at start"], code["asked about"]):
                 return
             code["asked about"] = current
-        out = len(client.in_flight)              # the other investors' calls that are out now
-        answer = ask(
-            "The engine code changed during this run. Applying it now restarts the whole run on "
-            "the new code: the budget is signed again, the spend counts from $0 and the saved "
-            "replies are reused. Lost: the budget signature and this run's spend count ($%.2f "
-            "spent), the name approvals and wealth and fame exclusions "
-            "given so far (%d names approved, asked again), and the call-type stop counts. Not "
-            "lost: %s, and every saved reply and agent verdict file is kept "
-            "and reused. Type Approve to apply it now; anything else applies it next run."
-            % (spend.spent, engine.approved, "the %d calls in flight (after the restart Monid is "
-               "asked for each one's reply by its run id; one with no run id yet asks you for "
-               "Resend)" % out if out else "no call is in flight"))
-        if answer.strip() == "Approve":
-            restart()
+        shown = None
+        while True:
+            spent, calls_out = client.at_stake()     # the other investors' calls are out too
+            if (spent, calls_out) == shown:          # what the user approved still holds
+                return restart()
+            shown = spent, calls_out
+            answer = ask(
+                "The engine code changed during this run. Applying it now restarts the whole run on "
+                "the new code: the budget is signed again, the spend counts from $0 and the saved "
+                "replies are reused. Lost: the budget signature and this run's spend count ($%.2f "
+                "spent), the name approvals and wealth and fame exclusions "
+                "given so far (%d names approved, asked again), and the call-type stop counts. Not "
+                "lost: %s, and every saved reply and agent verdict file is kept "
+                "and reused. Type Approve to apply it now; anything else applies it next run."
+                % (spent, engine.approved, "the %d calls in flight (after the restart Monid is "
+                   "asked for each one's reply by its run id; one with no run id yet asks you for "
+                   "Resend)" % calls_out if calls_out else "no call is in flight"))
+            if answer.strip() != "Approve":
+                return
 
-    engine = Engine(client, store, LinkIndex(), tasks, ask, log, sleep, between_steps)
+    engine = Engine(client, store, LinkIndex(), tasks, ask, log, sleep, between_steps, terminal)
     people = engine.run(investors)                                            # steps 2-8
     between_steps()
     kept, removed = output.final_check(people, tasks, store)                  # step 9
