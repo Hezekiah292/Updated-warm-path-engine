@@ -963,59 +963,87 @@ class Run(unittest.TestCase):
         self.run_engine(FakeMonid(routes()), agents=lambda step, folder: (order.append(step), agents(step, folder)))
         self.assertEqual(order[-5:], ["step8_names_1", "step8b_deep_search", "step9_check1", "step9_check2", "step9_az_check"])
 
-    def test_step_8b_a_missed_person_joins_the_investor_approved_by_default_with_a_checked_link(self):
-        fake = FakeMonid(self.deep_routes())
-        path = self.run_engine(fake, agents=FakeAgents(REVIEW, SEARCHES, missed={"Grace Hopper": [self.GRACE]}))
+    def paid_for_links(self, fake):
+        """Every link lookup the run sent: step 6 and the same-person check."""
+        return [(e, i) for e, i in fake.sent if e in (HARVEST, SALES_NAV, APOLLO, PERSON)
+                and "currentCompanies" not in i.get("body", {})]                 # the investor's own profile aside
+
+    def test_step_8b_a_missed_person_joins_the_investor_and_the_a_z_check_verifies_the_quoted_link(self):
+        fake, plain = FakeMonid(self.deep_routes()), FakeMonid(self.deep_routes())
+        agents = FakeAgents(REVIEW, SEARCHES, missed={"Grace Hopper": [self.GRACE]})
+        path = self.run_engine(fake, agents=agents)
         self.assertIn("Names for Paul Kudlow:\n  1. Grace Hopper, for Paul Kudlow (company)\n"
                       "Approved by default; wealth and fame exclusions: none.", self.said)
+        item = next(i for i in agents.items["step9_az_check"] if i["name"] == "Grace Hopper")
+        self.assertEqual((item["link"], item["candidate_links"]), ("", ["https://www.linkedin.com/in/grace-hopper-3"]))
         row = next(r for r in self.table(path, "Warm paths") if r["person"] == "Grace Hopper")
-        self.assertEqual((row["linkedin"], row["source_part"], row["sources"], row["flags"], row["part_rank"]),
-                         ("https://www.linkedin.com/in/grace-hopper-3", "raw_search", "team", "new from raw-file search", 1))
-        self.assertIn((PERSON, {"body": {"username": "https://www.linkedin.com/in/grace-hopper-3"}}), fake.sent)
+        self.assertEqual((row["linkedin"], row["linkedin_status"], row["source_part"], row["sources"], row["part_rank"]),
+                         ("https://www.linkedin.com/in/grace-hopper-3", "verified", "raw_search", "team", 1))
+        self.assertEqual(row["flags"], "new from raw-file search; link added/changed")
         for check in ("step9_check1", "step9_check2", "step9_az_check"):         # she goes through the final checks
             self.assertIn("Grace Hopper", [i["name"] for i in self.agents.items[check]])
         self.assertEqual(len([r for r in self.sheet(path) if r[2] == "Grace Hopper"]), 1)   # two replies: one row
+        self.assertFalse(any("grace" in json.dumps(i).lower() for e, i in fake.sent if e != OVERVIEW))
+        self.out, self.calls = tempfile.mkdtemp(), tempfile.mkdtemp()
+        self.run_engine(plain, agents=FakeAgents(REVIEW, SEARCHES))              # the same run with no 8b finding
+        as_sent = lambda monid: sorted(json.dumps(call, sort_keys=True) for call in monid.sent)
+        self.assertEqual(as_sent(fake), as_sent(plain))      # step 8b itself sent nothing: links from the raw files only
 
-    def test_step_8b_a_link_for_a_row_without_one_goes_through_the_same_person_check(self):
+    def test_step_8b_a_quoted_link_for_a_row_without_one_is_a_candidate_with_no_same_person_call(self):
         fake = FakeMonid(self.deep_routes())
-        path = self.run_engine(fake, agents=FakeAgents(REVIEW, SEARCHES, found_links={"rsm-uhn-77": [self.ROGER]}))
-        row = next(r for r in self.table(path, "Warm paths") if r["person"] == "Roger S. McIntyre")
-        self.assertEqual((row["linkedin"], row["source_part"]), ("https://www.linkedin.com/in/rsm-uhn-77", "engine"))
-        self.assertIn((PERSON, {"body": {"username": "https://www.linkedin.com/in/rsm-uhn-77"}}), fake.sent)
-
-    def test_step_8b_a_namesakes_link_does_not_count_and_is_no_candidate_for_the_a_z_check(self):
-        namesake = [r for r in self.deep_routes() if "rsm-uhn-77" not in r[1]] + [
-            (PERSON, "rsm-uhn-77", {"experience": [{"companyName": "Acme Plumbing"}]})]
         agents = FakeAgents(REVIEW, SEARCHES, found_links={"rsm-uhn-77": [self.ROGER]})
-        path = self.run_engine(FakeMonid(namesake), agents=agents)
-        item = next(i for i in agents.items["step9_az_check"] if i["name"] == "Roger S. McIntyre")
-        self.assertEqual((item["link"], item["candidate_links"]), ("", []))      # the A-Z agent cannot bring it back
-        row = next(r for r in self.table(path, "Extras") if r["person"] == "Roger S. McIntyre")
-        self.assertEqual((row["linkedin"], row["linkedin_status"]), (None, "none"))
-        self.assertIn("step 8b found a link of a namesake, so it does not count", row["flags"])
-
-    def test_step_8b_a_link_that_could_not_be_checked_stays_a_candidate(self):
-        fake = FakeMonid(self.deep_routes(), rate_limited=[(PERSON, "rsm-uhn-77")])
-        agents = FakeAgents(REVIEW, SEARCHES, found_links={"rsm-uhn-77": [self.ROGER]})
-        self.run_engine(fake, agents=agents)
+        path = self.run_engine(fake, agents=agents)
         item = next(i for i in agents.items["step9_az_check"] if i["name"] == "Roger S. McIntyre")
         self.assertEqual((item["link"], item["candidate_links"]), ("", ["https://www.linkedin.com/in/rsm-uhn-77"]))
+        row = next(r for r in self.table(path, "Warm paths") if r["person"] == "Roger S. McIntyre")
+        self.assertEqual((row["linkedin"], row["source_part"]), ("https://www.linkedin.com/in/rsm-uhn-77", "engine"))
+        self.assertFalse(any("rsm-uhn-77" in json.dumps(i) for _, i in fake.sent))        # no everyinfra check
+        self.assertTrue(any(e["event"] == "step 8b: quoted links are candidates for the A-Z check"
+                            and e["name"] == "Roger S. McIntyre" for e in self.log()))
 
-    def test_step_8b_a_name_with_no_quoted_link_always_gets_the_step_5_and_6_link_search(self):
+    def test_step_8b_a_quoted_link_the_a_z_check_does_not_verify_leaves_the_row_in_extras(self):
+        agents = FakeAgents(REVIEW, SEARCHES, found_links={"rsm-uhn-77": [self.ROGER]},
+                            az={"Roger S. McIntyre": {"link": "", "link_status": "rejected", "link_reason": "a namesake"}})
+        path = self.run_engine(FakeMonid(self.deep_routes()), agents=agents)
+        row = next(r for r in self.table(path, "Extras") if r["person"] == "Roger S. McIntyre")
+        self.assertEqual((row["linkedin"], row["linkedin_status"], row["linkedin_reason"]), (None, "rejected", "a namesake"))
+
+    def test_step_8b_a_name_with_no_quoted_link_gets_no_link_search_and_goes_to_extras(self):
         grace = {k: v for k, v in self.GRACE.items() if k not in ("link", "link_quote")}
         no_link = [r for r in self.deep_routes() if r[0] != OVERVIEW] + [
             (OVERVIEW, "Paper X Paul Kudlow", {"text": "Paul Kudlow built TrendMD with his colleague Grace Hopper."}),
             (HARVEST, '"firstName": "Grace"', found_profile("Grace", "Hopper", "TrendMD", "grace-hopper-3"))]
-        fake = FakeMonid(no_link, charges={HARVEST: 0.01})
-        path = self.run_engine(fake, agents=FakeAgents(REVIEW, SEARCHES, missed={"Grace Hopper": [grace]}))
-        self.assertEqual([e for e, i in fake.sent if "Grace" in json.dumps(i) or "grace" in json.dumps(i)],
-                         [HARVEST, PERSON])                  # step 6, then its same-person check
-        row = next(r for r in self.table(path, "Warm paths") if r["person"] == "Grace Hopper")
-        self.assertEqual((row["linkedin"], row["source_part"]), ("https://www.linkedin.com/in/grace-hopper-3", "raw_search"))
-        self.out, self.calls = tempfile.mkdtemp(), tempfile.mkdtemp()
-        broke = FakeMonid(no_link, charges={PROFILE: 1.0})   # under the normal budget: at the cap, no paid lookup
-        self.run_engine(broke, budget=1, agents=FakeAgents(REVIEW, SEARCHES))
-        self.assertEqual([e for e, _ in broke.sent], [PROFILE])
+        fake = FakeMonid(no_link)
+        agents = FakeAgents(REVIEW, SEARCHES, missed={"Grace Hopper": [grace]})
+        path = self.run_engine(fake, agents=agents)
+        self.assertEqual([e for e, i in fake.sent if "grace" in json.dumps(i).lower()], [])     # no step 5/6, no check
+        item = next(i for i in agents.items["step9_az_check"] if i["name"] == "Grace Hopper")
+        self.assertEqual((item["link"], item["candidate_links"]), ("", []))
+        row = next(r for r in self.table(path, "Extras") if r["person"] == "Grace Hopper")
+        self.assertEqual((row["linkedin"], row["linkedin_status"], row["source_part"], row["flags"]),
+                         (None, "none", "raw_search", "new from raw-file search"))
+        self.assertNotIn("Grace Hopper", [r["person"] for r in self.table(path, "Warm paths")])
+
+    def test_step_8b_sends_no_call_whatever_the_agents_find(self):
+        calls = []
+        real = engine_module.Engine.call
+
+        def call(engine, *args, **more):
+            calls.append(args)
+            return real(engine, *args, **more)
+        agents = FakeAgents(REVIEW, SEARCHES, found_links={"rsm-uhn-77": [self.ROGER]},
+                            missed={"Grace Hopper": [self.GRACE, dict(self.GRACE, name="Ada Byron", link="", link_quote="")]})
+        deep = engine_module.Engine.deep_search
+
+        def deep_search(engine):
+            del calls[:]                                     # only what step 8b itself calls
+            found = deep(engine)
+            self.during_8b = list(calls)
+            return found
+        with mock.patch.object(engine_module.Engine, "call", call), \
+                mock.patch.object(engine_module.Engine, "deep_search", deep_search):
+            self.run_engine(FakeMonid(self.deep_routes()), agents=agents)
+        self.assertEqual(self.during_8b, [])
 
     def test_step_8b_names_go_through_facts_with_whatever_the_verdict_carries_and_none_is_dropped(self):
         said = {"file": None, "quote": "his colleague Grace Hopper"}

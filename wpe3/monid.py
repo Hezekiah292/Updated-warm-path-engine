@@ -23,6 +23,9 @@ RUN_LIST_PATH = "/v1/runs"
 RUN_LIST_PAGE = 100
 RUN_LIST_PAGES = 1000    # more pages than this: the lookup fails, so the call is not sent again
 PAGE_CACHE = 60          # seconds a page of the run list that was read is used again
+SLACK = 120              # seconds this machine's clock may be ahead of Monid's: the window opens that much earlier
+LOOKUP_TIMEOUT = 30      # seconds one read of the run list, or of a run's record in a lookup, may take
+SHAPE_TRIES = 3          # the read that checks the run list's shape is tried up to 3 times
 LOOKUP_WAIT = 30         # seconds between a send with no run id and its lookup in the run list
 BELL_GRACE = 120         # seconds after the bell that calls already out are still polled
 OVERSPEND_OK = 5.0       # going over the budget is fine if the overspend is $5 or less
@@ -65,6 +68,9 @@ class Monid:
 
     def __init__(self, request=None, sleep=time.sleep):
         self.request, self.sleep = request or _request, sleep
+        # a read for a lookup: the same request, with the short timeout when it is the real one
+        self.get = ((lambda path: request("GET", path)) if request else
+                    (lambda path: _request("GET", path, timeout=LOOKUP_TIMEOUT)))
         self.past_bell = lambda: False        # the client sets it: polling stops after the bell
         self.bell_rung = lambda: False        # the client sets it: no next page after the bell
         self.now = time.time                  # the client sets it: the run's clock
@@ -95,7 +101,7 @@ class Monid:
         read_at, page = self.pages.get(path, (None, None))
         fresh = read_at is not None and 0 <= self.now() - read_at < PAGE_CACHE
         if not fresh or (since is not None and read_at < since + LOOKUP_WAIT):
-            page = self.request("GET", path)
+            page = self.get(path)
             if not isinstance(page, dict) or not isinstance(page.get("items"), list):
                 raise LookupError("a page of Monid's run list has no \"items\" list")
             self.pages = {k: v for k, v in self.pages.items() if 0 <= self.now() - v[0] < PAGE_CACHE}
@@ -104,7 +110,7 @@ class Monid:
 
     def run_list_shape(self):
         """One free read of the run list: what is not as the lookup expects, or None."""
-        page = self.request("GET", "%s?limit=%d" % (RUN_LIST_PATH, RUN_LIST_PAGE))
+        page = self.get("%s?limit=%d" % (RUN_LIST_PATH, RUN_LIST_PAGE))
         if not isinstance(page, dict) or not isinstance(page.get("items"), list):
             return "no \"items\" list"
         if "cursor" in page and page["cursor"] is not None and not isinstance(page["cursor"], str):
@@ -121,18 +127,20 @@ class Monid:
 
     def find_run(self, provider, endpoint, tool_input, since=None):
         """Look a call up in Monid's run list: the id of a run with the same provider and
-        endpoint, created at or after `since` (when the call went out), whose record has the
-        same input (a COMPLETED one first, then the newest); None when there is none. None
-        is said only after every page back to `since` was read and every such run's record
-        was compared, all with no error; anything else raises: a page or a record that cannot
-        be read or is not in the known form, or the bell between two pages. One lookup runs
-        at a time.
+        endpoint, created at or after `since` (when the call went out) less SLACK seconds,
+        for a clock of this machine that is ahead of Monid's, whose record has the same input
+        (a COMPLETED one first, then the newest); None when there is none. None is said only
+        after every page back to that moment was read and every such run's record was
+        compared, all with no error; anything else raises: a page or a record that cannot be
+        read or is not in the known form, or the bell between two pages or two records. One
+        lookup runs at a time.
 
         The list is in the order of the run ids, newest first, and a run's "createdAt" is
         never before its id was made (the Meridius run's saved pages). So once the last run
         of a page was created before `since`, no later page holds a run made after it, and
         the paging stops there; only while the ids read so far really are in that order."""
         with self.lookup:
+            opens = None if since is None else since - SLACK
             runs, cursor, seen, ordered, last_id = [], None, set(), True, None
             while True:
                 page = self.page(cursor, since)
@@ -145,13 +153,13 @@ class Monid:
                         continue
                     if created_at(run) is None:
                         raise LookupError("run %s of Monid's run list states no \"createdAt\"" % run["runId"])
-                    if since is None or created_at(run) >= since:
+                    if opens is None or created_at(run) >= opens:
                         runs.append(run)
                 cursor = page.get("cursor")
                 if not cursor:
                     break                     # the last page
                 oldest = created_at(page["items"][-1]) if page["items"] else None
-                if since is not None and ordered and oldest is not None and oldest < since:
+                if opens is not None and ordered and oldest is not None and oldest < opens:
                     break                     # every later page is older than the call
                 if not isinstance(cursor, str) or cursor in seen or len(seen) >= RUN_LIST_PAGES:
                     raise LookupError("Monid's run list does not end")
@@ -162,7 +170,9 @@ class Monid:
             runs.sort(key=lambda run: run.get("status") != "COMPLETED")
             for run in runs:
                 if run["runId"] not in self.inputs:
-                    record = self.request("GET", "/v1/runs/" + run["runId"])
+                    if self.bell_rung():
+                        raise LookupError("the bell rang between two records of Monid's run list")
+                    record = self.get("/v1/runs/" + run["runId"])
                     if not isinstance(record, dict) or not isinstance(record.get("input"), dict):
                         raise LookupError("the record of run %s states no input" % run["runId"])
                     self.inputs[run["runId"]] = record["input"]
@@ -211,13 +221,13 @@ def given(tool_input):
     return json.dumps({k: v for k, v in normal(tool_input).items() if v != {}}, sort_keys=True)
 
 
-def _request(method, path, payload=None):
+def _request(method, path, payload=None, timeout=300):
     data = json.dumps(payload).encode() if payload is not None else None
     request = urllib.request.Request(API + path, data=data, method=method, headers={
         "Authorization": "Bearer " + os.environ["MONID_API_KEY"],
         "Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(request, timeout=300) as response:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             return json.load(response)
     except urllib.error.HTTPError as error:
         try:
@@ -357,15 +367,10 @@ class Store:
         return bool(self.marker(key).get("resent"))
 
     def sent_at(self, key):
-        """When the call last went out: what the marker says, else when the marker file was
-        written (a marker of before the time was noted); None when there is no marker."""
+        """When the call last went out; None when the marker does not say (a marker of
+        before the time was noted: the file's own time is not taken for it)."""
         when = self.marker(key).get("sentAt")
-        if isinstance(when, (int, float)):
-            return when
-        try:
-            return os.path.getmtime(self.path(key, "sent"))
-        except OSError:
-            return None
+        return when if isinstance(when, (int, float)) and not isinstance(when, bool) else None
 
     def sent_before(self, key):
         return os.path.exists(self.path(key, "sent"))
@@ -501,6 +506,8 @@ class Client:
         self.resent = 0              # calls sent again: no charge, or not in Monid's run list
         self.again = set()           # keys sent again once: never a second time
         self.lookup_off = None       # why the run-list lookup is off for this run, if it is
+        self.shape_unread = False    # the start's shape read failed: read again at the first lookup
+        self.shape_lock = threading.Lock()
         monid.past_bell = lambda: now() >= bell + BELL_GRACE     # calls already out: 120 s more
         monid.bell_rung = lambda: now() >= bell
         monid.now = now
@@ -616,6 +623,7 @@ class Client:
                          "charge: not sent again" % (run_id, record.get("status")))
         if self.now() >= self.bell:
             raise NoCall("bell: no call is sent again after the bell")
+        self.store.mark_sent(key, run_id, True, self.store.sent_at(key))     # the mark, before the re-send
         with self.lock:
             self.again.add(key)
             self.resent += 1
@@ -624,19 +632,42 @@ class Client:
         return None
 
     def check_run_list(self, say=lambda line: None):
-        """At the start of a run: one free read of Monid's run list. When it cannot be read
-        or is not in the form the lookup knows, the lookup is off for this run (so a call
-        with no run id is not sent again), said and logged."""
-        try:
-            wrong = self.monid.run_list_shape()
-        except Exception as error:
-            wrong = "%s: %s" % (type(error).__name__, error)
-        if wrong:
+        """At the start of a run: one free read of Monid's run list, tried up to SHAPE_TRIES
+        times. A list that is not in the form the lookup knows switches the lookup off for
+        this run (a call with no run id is then not sent again), said and logged. A read that
+        fails every time does not: the list is read again at the first lookup."""
+        self.say = say
+        wrong = failed = None
+        for attempt in range(SHAPE_TRIES):
+            try:
+                wrong, failed = self.monid.run_list_shape(), None
+                break
+            except Exception as error:
+                failed = "%s: %s" % (type(error).__name__, error)
+                if attempt + 1 < SHAPE_TRIES:
+                    self.sleep(POLL_SECONDS)
+        self.shape_unread = failed is not None
+        if failed:
+            self.log("run list not read: checked again at the first lookup", why=failed)
+            say("WARNING: Monid's run list could not be read (%s). It is read again at the first "
+                "lookup of a call that went out with no run id." % failed)
+        elif wrong:
             self.lookup_off = wrong
             self.log("run list lookup switched off for this run", why=wrong)
             say("WARNING: Monid's run list is not as expected (%s). The run-list lookup is off for "
                 "this run: a call that went out with no run id is not sent again." % wrong)
-        return wrong
+        return wrong or failed
+
+    def lookup_ready(self):
+        """Before a lookup: when the start's shape read failed, the shape is read now. Raises
+        when the lookup is off for this run, or the list still cannot be read."""
+        with self.shape_lock:
+            if self.shape_unread:
+                failed = self.check_run_list(getattr(self, "say", lambda line: None))
+                if self.shape_unread:
+                    raise LookupError("Monid's run list still cannot be read: " + failed)
+            if self.lookup_off:
+                raise LookupError("the lookup is off for this run: " + self.lookup_off)
 
     def listed_run(self, key, tool, tool_input):
         """A call with a sent marker and no run id is looked up in Monid's run list (user,
@@ -644,16 +675,16 @@ class Client:
         run created at or after the moment the call went out can match. A matching run: its
         id, kept with the marker. No match, after every page back to that moment was read
         with no error: the call is sent again once (None), never a second time, and never
-        after the bell. The lookup fails, or is off for this run: the call is not sent again."""
+        after the bell. The lookup fails, is off for this run, or the marker does not say
+        when the call went out: the call is not sent again."""
         sent_at = self.store.sent_at(key)
-        wait = LOOKUP_WAIT if sent_at is None else sent_at + LOOKUP_WAIT - self.now()
-        if wait > 0 and not self.lookup_off:
-            self.sleep(min(wait, LOOKUP_WAIT))
         try:
-            if self.lookup_off:
-                raise LookupError("the lookup is off for this run: " + self.lookup_off)
-            if sent_at is None:
-                raise LookupError("nothing says when the call went out")
+            if sent_at is None:               # no window to look in: never sent again
+                raise LookupError("the marker does not say when the call went out")
+            self.lookup_ready()
+            wait = sent_at + LOOKUP_WAIT - self.now()
+            if wait > 0:
+                self.sleep(min(wait, LOOKUP_WAIT))
             run_id = self.monid.find_run(tool.provider, tool.endpoint, tool_input, sent_at)
         except Exception as error:
             self.log("run list lookup failed: not sent again", tool=tool_id(tool),
@@ -671,6 +702,7 @@ class Client:
         if self.now() >= self.bell:
             raise NoCall("bell: Monid's run list has no such run, and no call is sent again "
                          "after the bell")
+        self.store.mark_sent(key, None, True, sent_at)       # the mark, before the re-send
         with self.lock:
             self.again.add(key)
             self.resent += 1

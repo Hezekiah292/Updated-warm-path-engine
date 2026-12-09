@@ -542,11 +542,11 @@ class Engine:
         this run (its file, not its text, is in the batch), each with the investors it was
         asked for and their current warm paths, for missed people and for LinkedIn links. A
         missed person goes through facts() with whatever fields the verdict carries and joins
-        its investor, approved by default, unless the investor has that name already. Then
-        the code always looks for the link of every such person: the same-person check of
-        step 6 on a link the agents quoted, steps 5 and 6 when they quoted none. A link the
-        agents quoted for an older row that has none goes through the same check. These are
-        calls under the normal budget and bell. Returns all the people."""
+        its investor, approved by default, unless the investor has that name already. Step 8b
+        makes no call (user, 9 Dec: as in the Hyviva run): links come only from the raw files,
+        as the agents quote them. A quoted link for a row without a link is a candidate for
+        the final A-Z check, which verifies it; a name with no quoted link gets no link
+        search and goes to Extras. Returns all the people."""
         good = {inv["name"]: inv for inv in self.investors if not inv["error"]}
         items, keys = [], {}
         for key in sorted(self.asked_for):
@@ -584,7 +584,6 @@ class Engine:
                     link = links.canonical_of(said["link"])
                     candidates.setdefault((said["investor"], names.norm(" ".join(said["name"].split()))),
                                           []).append((link, key))
-        jobs = []
         for name, inv in good.items():
             was_dropped = {names.norm(d["name"]): d["reason"] for d in reversed(self.dropped)
                            if d["investor"] == name}
@@ -593,38 +592,20 @@ class Engine:
                 if names.norm(p["name"]) in was_dropped:
                     p["note"] = "previously dropped: " + was_dropped[names.norm(p["name"])]
             self.approve_by_default(inv, new)
-            unquoted = [p for p in new if (name, names.norm(p["name"])) not in candidates]
-            if unquoted:                         # no link quoted: steps 5 and 6
-                jobs.append(lambda inv=inv, unquoted=unquoted: self.find_links(inv, unquoted, "searched"))
             for p in inv["people"]:
                 found = candidates.get((name, names.norm(p["name"])))
                 if found and not p["link"]:
-                    jobs.append(lambda inv=inv, p=p, found=found: self.deep_link(inv, p, found))
-        at_once(jobs)
+                    self.deep_link(inv, p, found)
         return self.people()
 
     def deep_link(self, inv, p, found):
-        """One link the agents quoted for a row without a link: the existing same-person check
-        decides. A namesake's link is dropped for good. Two different links, or a link that
-        could not be checked, do not count: they go to the A-Z check as candidates."""
-        distinct = sorted({link.lower(): link for link, _ in found}.values())
-        p["candidate_links"] = distinct
+        """The links the agents quoted from the raw files for a row without a link. No call is
+        made and none counts as the row's link here: they go to the final A-Z check as
+        candidates, with the raw files they were quoted from, and that check verifies one."""
+        p["candidate_links"] = sorted({link.lower(): link for link, _ in found}.values())
         p["link_sources"] = sorted({key for _, key in found})
-        if len(distinct) != 1:
-            self.log("step 8b: more than one link, none counts", investor=inv["name"], name=p["name"])
-            return
-        if inv["linked"] >= LINKED_STOP:
-            self.log("link-finding stopped at 30 linked", investor=inv["name"], name=p["name"])
-            return
-        evidence = " ".join(self.store.text(key) for key in p["sources"])
-        same = self.right_person(inv, p, distinct[0], evidence)
-        if same:
-            self.linked(inv, p, distinct[0], "step 8b", p["link_sources"])
-        elif same is None:
-            p["link_note"] = "step 8b found a link but it could not be checked, so it does not count"
-        else:                                    # a namesake: no candidate for the A-Z check either
-            p["candidate_links"], p["link_sources"] = [], []
-            p["link_note"] = "step 8b found a link of a namesake, so it does not count"
+        self.log("step 8b: quoted links are candidates for the A-Z check", investor=inv["name"],
+                 name=p["name"], links=p["candidate_links"])
 
 
 REFUSED_TRIES = 3        # a call refused with a 503 or Monid's own 5xx code is sent again up to 3 times
