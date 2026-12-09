@@ -115,7 +115,8 @@ AZ_CHECK = (
     '"project", "hook", "opener", "strength"}. The verdict file is {"agent_id": your own id, '
     '"verdicts": [...]}; an agent_id that is in a deep-search verdict file is refused. The '
     "engine checks: a TRUE evidence_quote is verbatim (whitespace aside) in evidence_file; "
-    "a verified link is the row's link or one of its candidate_links; link_quote is verbatim "
+    "a verified link is the row's link or one of its candidate_links, and never one of its "
+    "rejected_links (the same-person check found a namesake); link_quote is verbatim "
     "in link_file and contains the /in/ slug or the person's name.")
 LINK_STATUS = ("verified", "none", "rejected")
 STRENGTHS = ("strong", "medium", "weak")
@@ -290,7 +291,7 @@ def az_verdict(v, item):
     """FALSE needs its reason. TRUE needs an evidence quote that is verbatim in its evidence
     file, the outreach columns, a strength, and a link status; a verified link needs a quote
     that is verbatim in its link file and holds the link's /in/ slug or the person's name, and
-    it must be the row's own link or one of its candidates."""
+    it must be the row's own link or one of its candidates, and never a rejected link."""
     if v.get("verdict") == "FALSE":
         return isinstance(v.get("reason"), str) and bool(v["reason"].strip())
     if v.get("verdict") != "TRUE" or not isinstance(v.get("reason", ""), str):
@@ -309,6 +310,7 @@ def az_verdict(v, item):
     if v["link_status"] != "verified":
         return True
     own = {slug_of(link) for link in [item.get("link")] + list(item.get("candidate_links", [])) if link}
+    own -= {slug_of(link) for link in item.get("rejected_links", [])}    # a namesake's link: never
     if slug_of(v.get("link") if isinstance(v.get("link"), str) else "") not in own:
         return False                          # only the row's own link or one of its candidates
     link_file = az_file(v.get("link_file"), item)

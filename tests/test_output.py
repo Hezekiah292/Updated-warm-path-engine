@@ -319,6 +319,13 @@ class FinalAZCheck(unittest.TestCase):
                          link_quote="https://www.linkedin.com/in/jane-doe-cand")
         self.assertFalse(az_verdict(candidate, item))
         self.assertTrue(az_verdict(candidate, dict(item, candidate_links=["https://www.linkedin.com/in/jane-doe-cand"])))
+        rejected = ["https://www.linkedin.com/in/Jane-Doe-Cand/"]            # the same-person check found a namesake
+        self.assertFalse(az_verdict(candidate, dict(item, candidate_links=["https://www.linkedin.com/in/jane-doe-cand"],
+                                                    rejected_links=rejected)))       # never, candidate or not
+        self.assertFalse(az_verdict(candidate, dict(item, link="https://www.linkedin.com/in/jane-doe-cand",
+                                                    rejected_links=rejected)))
+        from wpe3 import agents as agents_module
+        self.assertIn("never one of its rejected_links", agents_module.AZ_CHECK)
 
     def test_the_verdict_file_must_carry_an_agent_id_and_not_one_of_the_deep_search(self):
         from wpe3 import agents

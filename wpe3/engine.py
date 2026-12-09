@@ -485,7 +485,8 @@ class Engine:
     def right_person(self, inv, p, link, evidence):
         """After step 6 finds a link: everyinfra gets the profile, and code compares its
         employer, school and field with the person's source evidence. A mismatch is a
-        namesake: the link is removed. None when the profile could not be fetched."""
+        namesake: the link is removed, and kept on the row as rejected (rejected_links), so
+        that no later step brings it back. None when the profile could not be fetched."""
         reply = self.call(inv, PERSON_PROFILE, {"body": {"username": link}}, source=False)
         if not reply:
             self.log("link not checked", investor=inv["name"], name=p["name"], link=link)
@@ -493,6 +494,8 @@ class Engine:
         same = links.same_person(evidence, reply.output)
         self.counted(reply, 1 if same else 0)
         if not same:
+            with self.lock:
+                p.setdefault("rejected_links", []).append(link)
             self.log("link removed: a namesake", investor=inv["name"], name=p["name"], link=link)
         return same
 
@@ -601,7 +604,10 @@ class Engine:
     def deep_link(self, inv, p, found):
         """The links the agents quoted from the raw files for a row without a link. No call is
         made and none counts as the row's link here: they go to the final A-Z check as
-        candidates, with the raw files they were quoted from, and that check verifies one."""
+        candidates, with the raw files they were quoted from, and that check verifies one.
+        A link the same-person check already rejected as a namesake's is no candidate."""
+        rejected = {people.slug_of(link) for link in p.get("rejected_links", [])}
+        found = [(link, key) for link, key in found if people.slug_of(link) not in rejected]
         p["candidate_links"] = sorted({link.lower(): link for link, _ in found}.values())
         p["link_sources"] = sorted({key for _, key in found})
         self.log("step 8b: quoted links are candidates for the A-Z check", investor=inv["name"],

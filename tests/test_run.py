@@ -1008,6 +1008,49 @@ class Run(unittest.TestCase):
         row = next(r for r in self.table(path, "Extras") if r["person"] == "Roger S. McIntyre")
         self.assertEqual((row["linkedin"], row["linkedin_status"], row["linkedin_reason"]), (None, "rejected", "a namesake"))
 
+    def test_a_link_the_same_person_check_rejected_as_a_namesakes_is_kept_on_the_row_and_never_comes_back(self):
+        link = "https://www.linkedin.com/in/rsm-uhn-77"
+        namesake = [r for r in self.deep_routes() if r[0] != PERSON or "rsm-uhn-77" not in r[1]] + [
+            (HARVEST, '"firstName": "Roger"', found_profile("Roger S.", "McIntyre", "UHN", "rsm-uhn-77")),
+            (PERSON, "rsm-uhn-77", {"experience": [{"companyName": "Acme Plumbing"}]})]     # step 6: a namesake
+        fake, plain = FakeMonid(namesake), FakeMonid(namesake)
+        agents = FakeAgents(REVIEW, SEARCHES, found_links={"McIntyre of UHN: https": [self.ROGER]})   # 8b quotes that very link
+        path = self.run_engine(fake, agents=agents)
+        self.assertTrue(any(e["event"] == "link removed: a namesake" and e["link"] == link for e in self.log()))
+        item = next(i for i in agents.items["step9_az_check"] if i["name"] == "Roger S. McIntyre")
+        self.assertEqual((item["link"], item["candidate_links"], item["rejected_links"]), ("", [], [link]))
+        row = next(r for r in self.table(path, "Extras") if r["person"] == "Roger S. McIntyre")
+        self.assertEqual((row["linkedin"], row["linkedin_status"]), (None, "none"))
+        self.assertNotIn("Roger S. McIntyre", [r["person"] for r in self.table(path, "Warm paths")])
+        self.out, self.calls = tempfile.mkdtemp(), tempfile.mkdtemp()
+        self.run_engine(plain, agents=FakeAgents(REVIEW, SEARCHES))              # the same run with no 8b finding
+        as_sent = lambda monid: sorted(json.dumps(call, sort_keys=True) for call in monid.sent)
+        self.assertEqual(as_sent(fake), as_sent(plain))      # no new call
+
+    def test_an_a_z_verdict_that_verifies_a_rejected_link_is_refused(self):
+        link = "https://www.linkedin.com/in/rsm-uhn-77"
+        namesake = [r for r in self.deep_routes() if r[0] != PERSON or "rsm-uhn-77" not in r[1]] + [
+            (HARVEST, '"firstName": "Roger"', found_profile("Roger S.", "McIntyre", "UHN", "rsm-uhn-77")),
+            (PERSON, "rsm-uhn-77", {"experience": [{"companyName": "Acme Plumbing"}]})]
+        agents, good = FakeAgents(REVIEW, SEARCHES), FakeAgents(REVIEW, SEARCHES)
+        good.redo = True
+
+        def hook(step, folder):
+            if step == "step9_az_check":                     # an agent that brings the namesake's link back
+                file = next(os.path.join(self.calls, n) for n in sorted(os.listdir(self.calls))
+                            if n.endswith(".json") and "rsm-uhn-77" in open(os.path.join(self.calls, n)).read())
+                agents.az = {"Roger S. McIntyre": {"link": link, "link_status": "verified", "link_quote": link,
+                                                   "link_file": file}}
+            agents(step, folder)
+
+        def sleep(seconds):                                  # refused: the engine waits for a valid verdict
+            self.slept.append(seconds)
+            good("step9_az_check", os.path.join(self.out, "agent_tasks", "step9_az_check"))
+        path = self.run_engine(FakeMonid(namesake), agents=hook, sleep=sleep)
+        self.assertTrue(any("is not complete" in line for line in self.said))
+        row = next(r for r in self.table(path, "Extras") if r["person"] == "Roger S. McIntyre")
+        self.assertEqual(row["linkedin"], None)
+
     def test_step_8b_a_name_with_no_quoted_link_gets_no_link_search_and_goes_to_extras(self):
         grace = {k: v for k, v in self.GRACE.items() if k not in ("link", "link_quote")}
         no_link = [r for r in self.deep_routes() if r[0] != OVERVIEW] + [
