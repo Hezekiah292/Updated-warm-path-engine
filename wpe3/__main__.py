@@ -71,8 +71,9 @@ def run(investors_file, budget, bell, out, calls, ask=ask_on_terminal, monid=Non
         fingerprint=code_fingerprint, restart=restart):
     """Steps 1-11. Returns the path of the final file, or None when the run stopped."""
     os.makedirs(out, exist_ok=True)
-    terminal = threading.RLock()                 # one question with its answer, or one line, at a time
-    ask, say = one_at_a_time(ask, terminal), one_at_a_time(say, terminal)
+    terminal = threading.RLock()                 # one question with its answer at a time
+    ask = one_at_a_time(ask, terminal)
+    say = one_at_a_time(say, threading.Lock())   # whole lines, and never waiting for an answer
     investors, refused = load_investors(investors_file)                       # step 1
     for r in refused:
         say("Refused: %s (%s)" % (r["row"].get("name") or "no name", r["refused"]))
@@ -133,7 +134,7 @@ def run(investors_file, budget, bell, out, calls, ask=ask_on_terminal, monid=Non
             if answer.strip() != "Approve":
                 return
 
-    engine = Engine(client, store, LinkIndex(), tasks, ask, log, sleep, between_steps, terminal)
+    engine = Engine(client, store, LinkIndex(), tasks, ask, log, sleep, between_steps, terminal, say)
     people = engine.run(investors)                                            # steps 2-8
     between_steps()
     kept, removed = output.final_check(people, tasks, store)                  # step 9

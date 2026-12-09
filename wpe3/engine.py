@@ -1,6 +1,7 @@
 """Steps 2-8. Every investor goes through the steps on its own, all investors at once, and all
-its calls go out at once: nothing waits for another investor. An investor pauses only where the
-spec says: for the agents' name review and searches, and for the user's approval."""
+its calls go out at once: nothing waits for another investor but step 5, which reads every
+investor's replies and so waits for them. An investor pauses only where the spec says: for the
+agents' name review and searches, and for the user's approval."""
 import threading
 import time
 
@@ -61,7 +62,7 @@ def together(finds):
 
 class Engine:
     def __init__(self, client, store, index, tasks, ask, log, sleep=time.sleep,
-                 between_steps=lambda: None, terminal=None):
+                 between_steps=lambda: None, terminal=None, say=lambda line: None):
         self.client, self.store, self.index, self.tasks = client, store, index, tasks
         self.ask, self.log, self.sleep = ask, log, sleep
         self.between_steps = between_steps       # where a mid-run code change may be applied
@@ -71,40 +72,49 @@ class Engine:
         self.indexed = set()                     # the replies step 5 has read
         self.lock = threading.Lock()
         self.terminal = terminal or threading.RLock()    # held over one investor's two questions
+        self.say = say
         self.agents = agents.AGENTS              # the agents one investor's step is split over
 
     def run(self, rows):
         """Steps 2-8, every investor at once; returns all the approved people."""
-        investors = [dict(row, seen=set(), linked=0, people=[]) for row in rows]
+        investors = [dict(row, seen=set(), linked=0, people=[], profiled=threading.Event(),
+                          searched=threading.Event()) for row in rows]
+        self.investors = investors
         self.agents = max(1, agents.AGENTS // len(investors))    # 20 in all, the investors at once
         at_once([lambda n=n, inv=inv: self.logged_steps(inv, n) for n, inv in enumerate(investors, 1)])
         return [p for inv in investors for p in inv["people"]]
 
     def logged_steps(self, inv, n):
-        """An investor's error is logged at once; the other investors finish, then run() raises
-        the first error."""
+        """An investor's error is logged and printed at once; the other investors finish, then
+        run() raises the first error."""
         try:
             self.steps(inv, n)
         except BaseException as error:
             self.log("investor stopped by an error", investor=inv["name"], error=repr(error))
+            self.say("investor %s stopped by an error: %r" % (inv["name"], error))
             raise
+        finally:                                  # no more replies from this investor to wait for
+            inv["profiled"].set()
+            inv["searched"].set()
 
     def steps(self, inv, n):
         """Steps 2-8 for one investor, the n-th: each step starts as soon as this investor's
         own step before it is done. Its agent tasks have their own folders, named with n."""
         found = self.profile_people(inv)                                          # 2, 3
+        inv["profiled"].set()
         self.between_steps()
         self.review(inv, found, "step4_names_%d" % n)                             # 4
         self.between_steps()
-        self.find_links(inv, inv["people"])                                       # 5, 6
+        self.find_links(inv, inv["people"], "profiled")                           # 5, 6
         self.between_steps()
         if len(inv["people"]) > FEW_WARM_PATHS:
             return
         found = self.other_sources(inv, self.searches_for(inv, "step7_searches_%d" % n))   # 7
+        inv["searched"].set()
         self.between_steps()
         new = self.review(inv, found, "step8_names_%d" % n)                       # 8
         self.between_steps()
-        self.find_links(inv, new)
+        self.find_links(inv, new, "searched")
 
     # ---- calls ---------------------------------------------------------------------------
 
@@ -354,7 +364,7 @@ class Engine:
     def user_approval(self, inv, listed):
         """The user approves or deletes one investor's names, and names the wealth and fame
         exclusions among them: the terminal is held over the two questions, so nothing else
-        is asked or printed between them. Returns the ids of the approved people."""
+        is asked between them. Returns the ids of the approved people."""
         if not listed:
             return set()
         lines = ["Names to approve for %s:" % inv["name"]]
@@ -395,10 +405,16 @@ class Engine:
 
     # ---- steps 5, 6 and 8: links ---------------------------------------------------------
 
-    def find_links(self, inv, found):
+    def find_links(self, inv, found, replies_in):
+        """Step 5 reads the replies of every investor, so it waits until they are all in: the
+        step 2-3 replies ("profiled"), and after step 8 the step 7 replies too ("searched").
+        Only step 5 waits, and only when a person has no link yet."""
+        if any(not p["link"] for p in found):
+            for other in self.investors:
+                other[replies_in].wait()
         with self.lock:                                   # links the replies gave themselves
             inv["linked"] += sum(1 for p in found if p["link"])
-            read = len(self.indexed)                      # the replies saved so far, no later ones
+            read = len(self.indexed)
         self.log("step 5 read saved replies", investor=inv["name"], replies=read)
         for p in found:                                   # step 5: the raw files, free
             if inv["linked"] >= LINKED_STOP:

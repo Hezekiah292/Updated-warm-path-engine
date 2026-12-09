@@ -235,21 +235,41 @@ class Run(unittest.TestCase):
 
         def slow_numbers(engine, question, *rest):
             if "exclusions for Bob Stone" in question:
-                time.sleep(0.3)                              # time for Paul to speak, if he could
+                time.sleep(0.3)                              # time for Paul to ask, if he could
             return numbers(engine, question, *rest)
 
         def ask(question):
             if "Names to approve for Bob Stone" in question:
                 fake.release.set()                           # Paul goes on to his agent task and questions
             if "Wealth and fame exclusions for Bob Stone" in question:
-                between.extend(self.said + self.ask_all.asked[2:])
+                between.extend(self.ask_all.asked[2:])
             return self.ask_all(question)
         self.ask_all = answers(**YES)
         with mock.patch.object(engine_module.Engine, "numbers", slow_numbers):
             self.run_engine(fake, ask=ask)
-        self.assertEqual(between, [])                        # after "Sign?" and Bob's names: nothing said or asked
-        self.assertTrue(any("Agent task step4_names_1" in line for line in self.said))
+        self.assertEqual(between, [])                        # after "Sign?" and Bob's names: nothing asked
         self.assertTrue(any("Wealth and fame exclusions for Paul Kudlow" in q for q in self.ask_all.asked))
+
+    def test_an_open_question_holds_up_no_other_investors_lines_agents_or_steps(self):
+        self.write([PAUL, BOB])
+        fake, agents, started, open_question = SlowPaul(two_investors()), FakeAgents(REVIEW, SEARCHES), threading.Event(), []
+
+        def hook(step, folder):
+            agents(step, folder)
+            if step == "step4_names_1":
+                started.set()
+
+        def ask(question):
+            if "Names to approve for Bob Stone" in question:     # Bob's question stays open, unanswered,
+                fake.release.set()                               # while Paul goes on to his agent task
+                open_question.append((started.wait(5), [q for q in self.ask_all.asked if "Paul Kudlow:" in q]))
+            return self.ask_all(question)
+        self.ask_all = answers(**YES)
+        path = self.run_engine(fake, ask=ask, agents=hook)
+        self.assertEqual(open_question, [(True, [])])        # Paul's agents were started; his question waits its turn
+        self.assertTrue(any("Agent task step4_names_1" in line for line in self.said))
+        self.assertEqual(len([q for q in self.ask_all.asked if "Names to approve for Paul Kudlow:" in q]), 2)
+        self.assertEqual(len([r for r in self.sheet(path) if r[0] == "Paul Kudlow"]), 4)
 
     def test_an_investors_error_is_logged_and_the_other_investors_finish(self):
         agents = FakeAgents(REVIEW, SEARCHES)
@@ -267,6 +287,8 @@ class Run(unittest.TestCase):
         self.assertEqual(errors, {"Paul Kudlow": "RuntimeError('no agents for step4_names_1')",
                                   "Bob Stone": "RuntimeError('no agents for step7_searches_2')"})
         self.assertIn("step8_names_3", agents.items)         # the third investor went through all its steps
+        for investor, error in errors.items():               # and printed at once
+            self.assertIn("investor %s stopped by an error: %s" % (investor, error), self.said)
 
     def test_the_agents_of_a_step_are_20_in_all_over_the_investors_running_at_once(self):
         many = routes()
@@ -280,6 +302,28 @@ class Run(unittest.TestCase):
         self.write([PAUL, BOB, dict(BOB, name="Cy Young", linkedin="https://www.linkedin.com/in/cyyoung")])
         self.run_engine(FakeMonid(many))
         self.assertEqual(batches(), 6)                       # three investors: 20 // 3 each
+
+    def test_step_5_waits_for_the_replies_of_every_investor(self):
+        self.write([PAUL, BOB])
+        with_link = routes()                                 # Ann's link sits in a step 3 reply of Paul's
+        with_link[2] = (GOOGLE, "Paper X Paul Kudlow", [{"title": "Paper X", "authors": ["Jane Doe"]},
+                                                        {"name": "Ann Lee", "linkedinUrl": "https://www.linkedin.com/in/ann-lee-5"}])
+        bob = full_profile(("Ann Lee",), (), "bobstone")
+        del bob[0]["receivedRecommendations"][0]["givenByLink"]
+        fake = SlowPaul(with_link + [(PROFILE, "bobstone", anyapi_profile("Bob", "Stone")),
+                                     (HARVEST, '"firstName": "Bob"', bob)])
+
+        def ask(question):
+            if "Names to approve for Bob Stone" in question and not fake.returned:
+                threading.Timer(0.3, fake.release.set).start()   # Paul's replies come after Bob's approval
+            return self.ask_all(question)
+        self.ask_all = answers(**YES)
+        path = self.run_engine(fake, ask=ask)
+        self.assertEqual({r[2]: r[3] for r in self.sheet(path) if r[0] == "Bob Stone"},
+                         {"Ann Lee": "https://www.linkedin.com/in/ann-lee-5"})
+        self.assertFalse(any(e in (HARVEST, SALES_NAV, PERSON) and "Ann" in json.dumps(i) for e, i in fake.sent))
+        read = next(e for e in self.log() if e["event"] == "step 5 read saved replies" and e["investor"] == "Bob Stone")
+        self.assertEqual(read["replies"], 2 + 2 + 4)         # Bob's profile replies, Paul's, and Paul's entry searches
 
     def test_step_5_logs_how_many_saved_replies_it_read(self):
         self.run_engine(FakeMonid(routes()))
