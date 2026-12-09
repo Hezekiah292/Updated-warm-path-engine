@@ -29,8 +29,10 @@ INDUSTRY_SITES = ["pubmed.ncbi.nlm.nih.gov", "pmc.ncbi.nlm.nih.gov", "patents.go
                   "fortune.com", "geekwire.com", "techcrunch.com", "thenextweb.com"]
 
 # The only tools that continue by default when their call-type stop trips (user, 9 Dec).
+# Google is never stopped (user, 9 Dec).
 CONTINUE_BY_DEFAULT = {tool_id(PAGE), tool_id(SALES_NAVIGATOR), tool_id(AI_OVERVIEW),
-                       tool_id(DUCKDUCKGO), tool_id(PROFILE), tool_id(PAGE_2)}
+                       tool_id(DUCKDUCKGO), tool_id(PROFILE), tool_id(PAGE_2),
+                       tool_id(GOOGLE)}
 
 LINKED_STOP = 30         # 30 linked per investor stops link-finding for that investor
 FEW_WARM_PATHS = 9       # investors with 9 or fewer warm paths get the other sources

@@ -744,13 +744,13 @@ class Run(unittest.TestCase):
         self.run_engine(fake)
         self.assertEqual(len(self.ask.asked), 2)                                  # the budget and the final gate
         events = {(e["event"], e["tool"]) for e in self.log() if "call type" in e["event"]}
-        self.assertEqual(events, {("call type stopped", "mrscraper:/serp/google"),
+        self.assertEqual(events, {("call type stop approved by default", "mrscraper:/serp/google"),
                                   ("call type stopped", "litescrape:/google/ai-mode"),
                                   ("call type stop approved by default", "litescrape:/duckduckgo/search"),
                                   ("call type stop approved by default", "anyapi:/google.ai_overview_preview")})
         self.assertEqual(fake.count(OVERVIEW), 25 + 2 + 15)                       # count reset: every call goes out
         self.assertEqual(fake.count(DDG), 25 + 2 + 15)
-        for stopped in (GOOGLE, AI_MODE):
+        for stopped in (AI_MODE,):
             self.assertLessEqual(fake.count(stopped), 25)                         # stays stopped: step 7 not sent
         self.assertTrue(any(e["event"] == "call not made" and e["why"] == "call type stopped" for e in self.log()))
 

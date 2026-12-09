@@ -1136,7 +1136,8 @@ class CallTypeStop(unittest.TestCase):
         from wpe3 import engine
         self.assertEqual(engine.CONTINUE_BY_DEFAULT, {
             "litescrape:/web/fetch", "anyapi:/linkedin.search_leads", "anyapi:/google.ai_overview_preview",
-            "litescrape:/duckduckgo/search", "anyapi:/linkedin.profile", "dataforseo:/onpage/content-parsing"})
+            "litescrape:/duckduckgo/search", "anyapi:/linkedin.profile", "dataforseo:/onpage/content-parsing",
+            "mrscraper:/serp/google"})
 
     def test_stops_has_a_log_and_asks_nobody(self):
         stops = Stops()                                  # no log given: still nothing to call that is missing
