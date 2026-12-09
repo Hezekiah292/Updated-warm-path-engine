@@ -29,3 +29,12 @@ class EntryTies(unittest.TestCase):
     def test_agents_may_pull_subject_and_award_ties(self):
         self.assertIn("subject", agents.TIES)
         self.assertIn("award", agents.TIES)
+
+
+class Refusals(unittest.TestCase):
+    def test_switch_to(self):
+        from wpe3 import engine
+        self.assertEqual(engine.switch_to(engine.DUCKDUCKGO, {"queryParams": {"q": "a b"}}),
+                         (engine.GOOGLE, {"body": {"query": "a b"}}))
+        self.assertEqual(engine.switch_to(engine.AI_MODE, {"queryParams": {"q": "x"}})[0], engine.AI_OVERVIEW)
+        self.assertIsNone(engine.switch_to(engine.PAGE, {"body": {"url": "u"}}))

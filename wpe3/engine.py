@@ -5,7 +5,7 @@ import threading
 import time
 
 from . import agents, links, names, people
-from .monid import NoCall, RateLimited, Tool
+from .monid import NoCall, RateLimited, Refused, Tool
 
 PROFILE = Tool("anyapi", "/linkedin.profile", 0.0013)
 HARVEST = Tool("apify", "/harvestapi/linkedin-profile-search-by-name", 0.008)
@@ -96,6 +96,7 @@ class Engine:
         """One call; None when it was not made (logged with the reason). A rate-limited source
         call (steps 2, 3, 7) waits the seconds Monid names and is sent again, until the bell.
         A rate-limited link call (step 6) is not: the person goes on to the next tool."""
+        tries = 0
         while True:
             try:
                 reply = self.client.call(tool, tool_input)
@@ -107,6 +108,16 @@ class Engine:
                 self.log("call not made", investor=inv["name"], tool=tool.endpoint, why=str(limit))
                 return None
             except NoCall as why:
+                busy = isinstance(why, Refused) and "HTTP 5" in str(why)
+                if busy and tries < REFUSED_TRIES and self.client.now() + 5 * (tries + 1) < self.client.bell:
+                    tries += 1                                     # refused while busy: try again
+                    self.sleep(5 * tries)
+                    continue
+                other = isinstance(why, Refused) and switch_to(tool, tool_input)
+                if other:                                          # still refused: the other tool
+                    self.log("tool switched", investor=inv["name"], tool=tool.endpoint,
+                             to=other[0].endpoint, why=str(why))
+                    return self.call(inv, other[0], other[1], source)
                 self.log("call not made", investor=inv["name"], tool=tool.endpoint, why=str(why))
                 return None
             self.raw_file(reply.key)
@@ -456,6 +467,19 @@ class Engine:
         read = at_once([lambda link=link: self.search(inv, PAGE, {"body": {"url": link}})
                         for link in pages])
         return together(finds + read)
+
+
+REFUSED_TRIES = 3        # a call refused with HTTP 5xx is sent again up to 3 times
+
+
+def switch_to(tool, tool_input):
+    """The other tool for the same search when Monid keeps refusing one: DuckDuckGo -> Google,
+    AI Mode -> AI Overview. None for the rest."""
+    if tool == DUCKDUCKGO:
+        return GOOGLE, {"body": {"query": tool_input["queryParams"]["q"]}}
+    if tool == AI_MODE:
+        return AI_OVERVIEW, {"body": {"prompt": tool_input["queryParams"]["q"][:400]}}
+    return None
 
 
 NO_QUOTES = {ord(c): None for c in "\"“”„«»"}
