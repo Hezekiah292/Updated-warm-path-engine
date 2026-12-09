@@ -107,7 +107,7 @@ def opener(p):
 
 
 def strength(p):
-    if p["type"] in ("recommendation", "paper") or p.get("role") == "Co-founder":
+    if p["type"] in ("recommendation", "paper", "entry") or p.get("role") == "Co-founder":
         return "strong"                       # co-authors are always strong
     if p["type"] == "patent" and 0 < p.get("authors", 0) <= 6:
         return "medium"
