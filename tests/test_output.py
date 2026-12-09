@@ -1,3 +1,4 @@
+import json
 import os
 import tempfile
 import unittest
@@ -140,20 +141,247 @@ class Step10Templates(unittest.TestCase):
         self.assertIsNone(output.missing_part(person()))
 
 
+def passed(name="Jane Doe", link="https://www.linkedin.com/in/jane-doe-1", strength="strong", files=(), **more):
+    """A row the A-Z check passed."""
+    az = {"link": link, "link_status": "verified" if link else "none", "link_reason": "", "reason": "", "tie": "author",
+          "personal_relationship": "", "project": "Paper X", "hook": "h", "opener": "I saw o", "strength": strength,
+          "files": list(files)}
+    return dict(person(name, link, **dict({"source_part": "engine", "firm": "TrendMD"}, **more)), az=az)
+
+
 class Step11FinalFile(unittest.TestCase):
-    def test_warm_paths_sheet_and_a_dropped_sheet_with_every_removed_row_and_reason(self):
+    def table(self, book, name):
+        rows = [list(r) for r in book[name].iter_rows(values_only=True)]
+        return [dict(zip(rows[0], r)) for r in rows[1:]]
+
+    def test_three_sheets_with_the_same_columns_and_a_dropped_sheet_with_every_removed_row_and_reason(self):
         path = os.path.join(tempfile.mkdtemp(), "warm_paths.xlsx")
-        output.write_sheet(path, [person()], [{"investor": "Paul Kudlow", "name": "Omega Funds", "reason": "a firm"}])
+        gone = output.dropped_row(dict(person("Omega Funds"), firm="TrendMD"), "a firm")
+        output.write_sheet(path, [passed()], [passed("John Roe", link="")], [gone])
         book = load_workbook(path)
-        self.assertEqual(book.sheetnames, ["Warm paths", "Dropped"])
-        rows = list(book["Warm paths"].iter_rows(values_only=True))
-        self.assertEqual(list(rows[0]), output.COLUMNS)
-        self.assertEqual(list(rows[1]), ["Paul Kudlow", "https://www.linkedin.com/in/paulkudlow", "Jane Doe",
-                                         "https://www.linkedin.com/in/jane-doe-1", "paper",
-                                         "Co-authored 'Paper X' (Journal Y, 2019)",
-                                         "I saw you co-authored 'Paper X' (Journal Y, 2019) with Paul Kudlow", "strong"])
-        self.assertEqual([list(r) for r in book["Dropped"].iter_rows(values_only=True)],
-                         [["Investor", "Name", "Reason"], ["Paul Kudlow", "Omega Funds", "a firm"]])
+        self.assertEqual(book.sheetnames, ["Warm paths", "Extras", "Dropped"])
+        self.assertEqual(output.COLUMNS, [
+            "investor_name", "firm", "rank", "person", "linkedin", "warm_no_screen", "evidence_count", "sources", "flags",
+            "reason", "raw_keys", "linkedin_status", "linkedin_reason", "source_part", "part_rank", "investor_key", "tie",
+            "personal_relationship", "project", "hook", "opener", "strength"])
+        for name in book.sheetnames:
+            self.assertEqual([c.value for c in book[name][1]], output.COLUMNS)
+        self.assertEqual(self.table(book, "Warm paths"), [{
+            "investor_name": "Paul Kudlow", "firm": "TrendMD", "rank": 1, "person": "Jane Doe",
+            "linkedin": "https://www.linkedin.com/in/jane-doe-1", "warm_no_screen": True, "evidence_count": 1,
+            "sources": "paper", "flags": None, "reason": None, "raw_keys": "k1", "linkedin_status": "verified",
+            "linkedin_reason": None, "source_part": "engine", "part_rank": 1, "investor_key": "paulkudlow",
+            "tie": "author", "personal_relationship": None, "project": "Paper X", "hook": "h", "opener": "I saw o",
+            "strength": "strong"}])
+        extra = self.table(book, "Extras")[0]
+        self.assertEqual((extra["person"], extra["linkedin"], extra["linkedin_status"], extra["rank"], extra["part_rank"]),
+                         ("John Roe", None, "none", 1, 2))
+        dropped = self.table(book, "Dropped")[0]
+        self.assertEqual({k: v for k, v in dropped.items() if v is not None}, {
+            "investor_name": "Paul Kudlow", "firm": "TrendMD", "person": "Omega Funds", "reason": "a firm",
+            "evidence_count": 1, "sources": "paper", "raw_keys": "k1", "source_part": "engine", "investor_key": "paulkudlow"})
+
+    def test_a_row_goes_to_warm_paths_only_with_a_verified_link_else_to_extras(self):
+        warm, extras, duplicates = output.route([passed(), passed("John Roe", link=""), passed("Ann Lee", link="")])
+        self.assertEqual(([p["name"] for p in warm], [p["name"] for p in extras], duplicates),
+                         (["Jane Doe"], ["John Roe", "Ann Lee"], []))
+
+    def test_the_same_person(self):
+        same = lambda a, b, **more: output.same_person(passed(a, link=""), passed(b, link="", **more))
+        self.assertTrue(same("Jonathan Smith", "Jon Smith"))             # first 3 letters of the first name, surname
+        self.assertTrue(same("José Álvarez", "Jose Alvarez"))            # accents removed
+        self.assertTrue(same("Smith, Jonathan", "Jonathan Smith"))       # "Last, First" flipped
+        self.assertTrue(same("Lord Norman Foster", "Sir Norman Foster")) # titles removed
+        self.assertTrue(same("Dr. Jane Doe", "Jane Doe"))
+        self.assertTrue(same("McIntyre", "Roger S. McIntyre"))           # a surname alone and a full name
+        self.assertTrue(same("Roger McIntyre", "Roger S. McIntyre"))     # one name's words are in the other's
+        self.assertFalse(same("Jane Doe", "John Doe"))
+        self.assertFalse(same("Jane Doe", "Jane Roe"))
+        self.assertFalse(same("Jo Smith", "Jon Smyth"))
+        link = "https://www.linkedin.com/in/jd-1"
+        self.assertTrue(output.same_person(passed("Jane Doe", link), passed("J. D. Example", link + "/")))   # the same slug
+        self.assertFalse(output.same_person(passed("Jane Doe", link), passed("Ann Lee", "https://www.linkedin.com/in/al")))
+
+    def test_of_duplicates_the_row_with_a_link_then_the_stronger_then_the_one_with_more_files_is_kept(self):
+        kept = lambda rows: [(p["name"], p["az"]["strength"]) for part in output.route(rows)[:2] for p in part]
+        gone = lambda rows: [(p["name"], p["removed"]) for p in output.route(rows)[2]]
+        link = [passed("Jon Smith", link="", strength="strong"), passed("Jonathan Smith", strength="weak")]
+        self.assertEqual((kept(link), gone(link)), ([("Jonathan Smith", "weak")], [("Jon Smith", "duplicate of Jonathan Smith")]))
+        stronger = [passed("Jon Smith", link="", strength="medium"), passed("Jonathan Smith", link="", strength="strong")]
+        self.assertEqual(gone(stronger), [("Jon Smith", "duplicate of Jonathan Smith")])
+        files = [passed("Jon Smith", link=""), passed("Jonathan Smith", link="", files=["k2"])]
+        self.assertEqual(gone(files), [("Jon Smith", "duplicate of Jonathan Smith")])
+        other_investor = [passed("Jon Smith"), passed("Jon Smith", investor="Bob Stone")]
+        self.assertEqual(gone(other_investor), [])           # per investor
+
+    def test_rank_is_per_investor_within_each_sheet_by_strength_then_files_then_name(self):
+        rows = [passed("Cy Young", strength="weak"), passed("Bo Chen", files=["k2"]), passed("Ann Lee"), passed("Al Poe"),
+                passed("Di Park", strength="medium", source_part="raw_search", type="team"),
+                passed("Ed Bow", investor="Bob Stone", strength="weak")]
+        part = output.ranks(rows, lambda p: (p["investor"], p["source_part"]))
+        filled = {r["person"]: r for r in output.sheet_rows(rows, part)}
+        self.assertEqual({n: r["rank"] for n, r in filled.items()},
+                         {"Bo Chen": 1, "Al Poe": 2, "Ann Lee": 3, "Di Park": 4, "Cy Young": 5, "Ed Bow": 1})
+        self.assertEqual({n: r["part_rank"] for n, r in filled.items()},
+                         {"Bo Chen": 1, "Al Poe": 2, "Ann Lee": 3, "Di Park": 1, "Cy Young": 4, "Ed Bow": 1})
+        self.assertEqual([r["person"] for r in output.sheet_rows(rows, part)],
+                         ["Bo Chen", "Al Poe", "Ann Lee", "Di Park", "Cy Young", "Ed Bow"])
+        self.assertEqual((filled["Di Park"]["sources"], filled["Di Park"]["flags"]), ("team", "new from raw-file search"))
+        self.assertEqual((filled["Bo Chen"]["evidence_count"], filled["Bo Chen"]["raw_keys"]), (2, "k1,k2"))
+
+    def test_flags(self):
+        self.assertEqual(output.flags(passed()), "")
+        self.assertEqual(output.flags(passed(strength="weak")), "weak tie")
+        changed = passed()
+        changed["az"]["link"] = "https://www.linkedin.com/in/other-9"
+        self.assertEqual(output.flags(changed), "link added/changed")
+        added = passed(link="")
+        added["az"]["link"] = "https://www.linkedin.com/in/jane-doe-1"
+        self.assertEqual(output.flags(added), "link added/changed")
+        noted = passed(source_part="raw_search", note="previously dropped: a firm", strength="weak")
+        self.assertEqual(output.flags(noted), "new from raw-file search; previously dropped: a firm; weak tie")
+
+    def test_an_investor_stopped_by_an_error_is_a_dropped_row(self):
+        row = output.error_row({"investor": "Bob Stone", "firm": "Stone Bio", "error": "RuntimeError('x')",
+                                "investor_linkedin": "https://www.linkedin.com/in/bobstone"})
+        self.assertEqual((row["investor_name"], row["firm"], row["person"], row["reason"], row["investor_key"]),
+                         ("Bob Stone", "Stone Bio", "", "investor stopped by an error: RuntimeError('x')", "bobstone"))
+
+
+class FinalAZCheck(unittest.TestCase):
+    def setUp(self):
+        self.out = tempfile.mkdtemp()
+        self.store = Store(tempfile.mkdtemp())
+        self.store.save("k1", None, None, {"output": {"snippet": "Paul Kudlow and Jane Doe wrote Paper X",
+                                                      "url": "https://www.linkedin.com/in/jane-doe-1"}})
+        self.store.save("k2", None, None, {"output": {"text": "An Award, given to Paul Kudlow by Ann Lee"}})
+
+    def tasks(self, agent, said=None):
+        return AgentTasks(self.out, (said if said is not None else []).append, lambda s: None, agent)
+
+    def item(self, **more):
+        agent = FakeAgents()
+        tasks = AgentTasks(tempfile.mkdtemp(), lambda line: None, lambda s: None, agent)
+        output.az_check([person(**more)], tasks, self.store)
+        return agent.items["step9_az_check"][0]
+
+    def test_up_to_20_agents_check_every_row_true_or_false(self):
+        people = [person("Person %d" % n) for n in range(45)]
+        agent = FakeAgents(az={"Person 3": {"verdict": "FALSE", "reason": "an organisation"}})
+        passed_rows, failed = output.az_check(people, self.tasks(agent), self.store)
+        folder = os.path.join(self.out, "agent_tasks", "step9_az_check")
+        self.assertEqual(len([n for n in os.listdir(folder) if not n.endswith(".verdict.json")]), 20)
+        self.assertEqual((len(passed_rows), [(p["name"], p["removed"]) for p in failed]),
+                         (44, [("Person 3", "final check FALSE: an organisation")]))
+        az = passed_rows[0]["az"]
+        self.assertEqual((az["strength"], az["link"], az["link_status"], az["files"]),
+                         ("strong", "https://www.linkedin.com/in/jane-doe-1", "verified", ["k1", "k1"]))
+        self.assertEqual(output.files_of(passed_rows[0]), ["k1"])        # distinct files
+
+    def test_what_a_complete_a_z_verdict_is(self):
+        from wpe3.agents import az_verdict
+        item = self.item()
+        true = FakeAgents().az_verdict(item)
+        self.assertTrue(az_verdict(true, item))
+        self.assertTrue(az_verdict(dict(true, evidence_file="k1.json", link_file="k1.json"), item))     # by file name
+        self.assertTrue(az_verdict(dict(true, evidence_quote="Paul Kudlow and  Jane\n Doe"), item))     # whitespace aside
+        self.assertTrue(az_verdict(dict(true, evidence_file="k2.json", evidence_quote="given to Paul Kudlow by Ann Lee"),
+                                   item))                                # another saved reply of the raw folder
+        self.assertTrue(az_verdict({"verdict": "FALSE", "reason": "deceased"}, item))
+        self.assertTrue(az_verdict(dict(true, link="", link_status="none", link_quote="", link_file=""), item))
+        for wrong in ({"verdict": "FALSE", "reason": " "}, {"verdict": "keep"},
+                      dict(true, evidence_quote="worked closely together"),      # not in the file
+                      dict(true, evidence_quote="paul kudlow and jane doe"),     # not verbatim
+                      dict(true, evidence_quote=""), dict(true, evidence_file="/etc/hostname"),
+                      dict(true, evidence_file="k9.json"), dict(true, evidence_quote="x" * 301),
+                      dict(true, strength="very strong"), dict(true, opener="You wrote Paper X"), dict(true, hook=""),
+                      dict(true, tie=""), dict(true, link_status="maybe"),
+                      dict(true, link="https://www.linkedin.com/in/someone-else"),        # not in the link file
+                      dict(true, link_quote="wrote Paper X"),                             # no slug and no name in it
+                      dict(true, link_quote="https://www.linkedin.com/in/jane-doe-2"),    # not in the link file
+                      dict(true, link_file="k2.json")):
+            self.assertFalse(az_verdict(wrong, item), wrong)
+        self.assertTrue(az_verdict(dict(true, link_quote="Paul Kudlow and Jane Doe"), item))   # the person's name
+
+    def test_the_verdict_file_must_carry_an_agent_id_and_not_one_of_the_deep_search(self):
+        from wpe3 import agents
+        deep = os.path.join(self.out, "agent_tasks", "step8b_deep_search")
+        os.makedirs(deep)
+        with open(os.path.join(deep, "batch_01_abc.verdict.json"), "w") as f:
+            json.dump({"agent_id": "agent-7", "verdicts": []}, f)
+        tasks = self.tasks(None)
+        self.assertEqual(tasks.agent_ids("step8b_deep_search"), {"agent-7"})
+        waiting = tasks.write("step9_az_check", "do it", [{"id": "z1"}])
+        path, valid = waiting[0][0], lambda v, item: True
+        for data, wrong in (({"verdicts": [{"id": "z1"}]}, 'no "agent_id"'),
+                            ({"agent_id": " ", "verdicts": [{"id": "z1"}]}, 'no "agent_id"'),
+                            ({"agent_id": "agent-7", "verdicts": [{"id": "z1"}]},
+                             "agent_id agent-7 did the raw-file deep search: refused")):
+            with open(path, "w") as f:
+                json.dump(data, f)
+            self.assertEqual(agents.read_verdicts(path, [{"id": "z1"}], valid, {"agent-7"}), wrong)
+        with open(path, "w") as f:
+            json.dump({"agent_id": "agent-8", "verdicts": [{"id": "z1"}]}, f)
+        self.assertEqual(agents.read_verdicts(path, [{"id": "z1"}], valid, {"agent-7"}), {"z1": {"id": "z1"}})
+
+    def test_an_entry_row_passes_the_both_names_rule_when_the_reply_is_about_its_entry(self):
+        from wpe3 import agents
+        item = self.item(type="entry", tie="award", title="An Award", entry_kind="award", quote="given by Ann Lee")
+        self.assertEqual((item["tie"], item["entry_title"]), ("award", "An Award"))
+        self.assertEqual(self.item()["entry_title"], "")     # not for a paper row
+        for instructions in (agents.AZ_CHECK, agents.FINAL_CHECK):
+            self.assertIn('An entry-type row (tie "subject" or "award") passes the both-names-in-one-reply rule when '
+                          "the reply is about that entry: the entry title (entry_title) is in it.", instructions)
+        self.assertIn('Entry ties (subject/award) are "strong" per the user.', agents.AZ_CHECK)
+
+
+class DeepSearchVerdict(unittest.TestCase):
+    def setUp(self):
+        self.store = Store(tempfile.mkdtemp())
+        self.store.save("k1", None, None, {"output": {"text": (
+            "Paul Kudlow built TrendMD with his colleague Grace Hopper (https://www.linkedin.com/in/grace-hopper-3). "
+            "Roger S. McIntyre: https://www.linkedin.com/in/roger-mcintyre-uhn")}})
+        self.item = {"id": "d1", "kind": "deep", "file": self.store.path("k1"), "reply_text": "", "investors": [
+            {"investor": "Paul Kudlow", "warm_paths": [{"name": "Roger S. McIntyre", "linkedin": ""},
+                                                       {"name": "Jane Doe", "linkedin": "https://www.linkedin.com/in/jane-doe-1"}]}]}
+        self.missed = {"investor": "Paul Kudlow", "name": "Grace Hopper", "tie": "team", "file": self.store.path("k1"),
+                       "quote": "his colleague Grace Hopper", "link": "https://www.linkedin.com/in/grace-hopper-3",
+                       "link_quote": "Grace Hopper (https://www.linkedin.com/in/grace-hopper-3)"}
+        self.link = {"investor": "Paul Kudlow", "name": "roger s. mcintyre", "file": "k1.json",
+                     "link": "https://www.linkedin.com/in/roger-mcintyre-uhn", "quote": "Roger S. McIntyre: https"}
+
+    def ok(self, missed=(), links=()):
+        from wpe3.agents import deep_search_verdict
+        return deep_search_verdict({"missed": list(missed), "links": list(links)}, self.item)
+
+    def test_quotes_and_links_must_be_verbatim_in_the_cited_file(self):
+        self.assertTrue(self.ok([self.missed], [self.link]))
+        self.assertTrue(self.ok())                           # the reply gives nothing
+        self.assertTrue(self.ok([dict(self.missed, link="", link_quote="")]))
+        self.assertTrue(self.ok([dict(self.missed, quote="his colleague\n  Grace Hopper")]))     # whitespace aside
+        for wrong in (dict(self.missed, quote="his friend Grace Hopper"), dict(self.missed, quote="His Colleague Grace Hopper"),
+                      dict(self.missed, quote=""), dict(self.missed, file="k2.json"), dict(self.missed, investor="Bob Stone"),
+                      dict(self.missed, tie="friend"), dict(self.missed, name="Paul Kudlow"), dict(self.missed, name=" "),
+                      dict(self.missed, link="https://www.linkedin.com/in/grace-hopper-4"),
+                      dict(self.missed, link_quote="Grace Hopper's profile"), dict(self.missed, link="grace-hopper-3")):
+            self.assertFalse(self.ok([wrong]), wrong)
+        self.assertFalse(self.ok([dict(self.missed, quote="x" * 301)]))
+        from wpe3.agents import deep_search_verdict
+        self.assertFalse(deep_search_verdict({"missed": []}, self.item))
+
+    def test_links_only_for_current_warm_paths_without_a_link(self):
+        self.assertTrue(self.ok(links=[self.link]))
+        self.assertFalse(self.ok(links=[dict(self.link, name="Jane Doe")]))          # she has a link
+        self.assertFalse(self.ok(links=[dict(self.link, name="Grace Hopper")]))      # not a current warm path
+        self.assertFalse(self.ok(links=[dict(self.link, link="https://www.linkedin.com/in/roger-mcintyre")]))
+        self.assertFalse(self.ok(links=[dict(self.link, quote="Roger's profile")]))
+
+    def test_the_deep_search_ties_are_those_of_the_name_review_and_the_recommendation(self):
+        from wpe3 import agents
+        self.assertEqual(agents.DEEP_TIES, agents.TIES + ("recommendation",))
+        self.assertIn("subject", agents.DEEP_TIES)
+        self.assertIn("award", agents.DEEP_TIES)
+        self.assertEqual((agents.DEEP_STEP, agents.AZ_STEP), ("step8b_deep_search", "step9_az_check"))
 
 
 if __name__ == "__main__":

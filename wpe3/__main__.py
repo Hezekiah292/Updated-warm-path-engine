@@ -1,18 +1,24 @@
 """One command runs steps 1-11:
 python -m wpe3 run --investors FILE --budget N --bell ISO --out DIR --calls DIR
 --calls is the one folder of saved replies, the same for every run, so a saved reply is
-reused free and never sent twice whatever --out is."""
+reused free and never sent twice whatever --out is.
+python -m wpe3 supervise <the same arguments> starts that run and, when its process dies
+without finishing, starts it again with the same arguments, until the run finishes or the bell
+rings. A run started again carries on: its budget signature (<out>/signed.json), the answers
+already given (<out>/answers.jsonl), its spend (<out>/spent.jsonl), the saved replies and the
+agent verdicts are reused."""
 import argparse
 import hashlib
 import json
 import os
+import subprocess
 import sys
 import threading
 import time
 from datetime import datetime
 
 from . import names, output
-from .engine import Engine
+from .engine import CONTINUE_BY_DEFAULT, Engine
 from .agents import AgentTasks
 from .links import LinkIndex
 from .monid import Budget, Client, Monid, OldCalls, Stops, Store
@@ -66,13 +72,67 @@ def restart():
     os.execv(sys.executable, [sys.executable, "-m", "wpe3"] + sys.argv[1:])
 
 
+def signed_before(out, signature):
+    """Is this run's budget signature already in <out>/signed.json: the same budget, bell and
+    code?"""
+    try:
+        with open(os.path.join(out, "signed.json"), encoding="utf-8") as f:
+            return json.load(f) == signature
+    except (OSError, ValueError):
+        return False
+
+
+def sign(out, signature):
+    """Save the signature of a newly signed run; its answers and its spend start empty."""
+    for name in ("answers.jsonl", "spent.jsonl"):
+        if os.path.exists(os.path.join(out, name)):
+            os.remove(os.path.join(out, name))
+    with open(os.path.join(out, "signed.tmp"), "w", encoding="utf-8") as f:
+        json.dump(signature, f)
+    os.replace(os.path.join(out, "signed.tmp"), os.path.join(out, "signed.json"))
+
+
+def lines_of(path):
+    """The whole JSON lines of a file; a half-written last line is left out."""
+    found = []
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    found.append(json.loads(line))
+                except ValueError:
+                    pass
+    except OSError:
+        pass
+    return found
+
+
+def remembered(ask, path, say):
+    """An ask() that keeps every answer the user gave in <out>/answers.jsonl, and after a
+    restart gives the same answer to the same question without asking again, and says so.
+    No answer (the terminal is closed) is not kept."""
+    known = {line["question"]: line["answer"] for line in lines_of(path)
+             if isinstance(line, dict) and "question" in line and "answer" in line}
+
+    def asking(question):
+        if question in known:
+            say('Answered before ("%s", kept in %s), not asked again: %s' % (known[question], path, question))
+            return known[question]
+        answer = ask(question)
+        if answer.strip():
+            known[question] = answer
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(json.dumps({"question": question, "answer": answer}, ensure_ascii=False) + "\n")
+        return answer
+    return asking
+
+
 def run(investors_file, budget, bell, out, calls, ask=ask_on_terminal, monid=None, now=time.time,
         say=print, sleep=time.sleep, old_calls=OLD_CALLS, agents_hook=None,
         fingerprint=code_fingerprint, restart=restart):
     """Steps 1-11. Returns the path of the final file, or None when the run stopped."""
     os.makedirs(out, exist_ok=True)
-    terminal = threading.RLock()                 # one question with its answer at a time
-    ask = one_at_a_time(ask, terminal)
+    ask = one_at_a_time(ask, threading.RLock())  # one question with its answer at a time
     say = one_at_a_time(say, threading.Lock())   # whole lines, and never waiting for an answer
     investors, refused = load_investors(investors_file)                       # step 1
     for r in refused:
@@ -81,15 +141,22 @@ def run(investors_file, budget, bell, out, calls, ask=ask_on_terminal, monid=Non
         say("No clean investor rows: nothing to run.")
         return None
     store = Store(calls, OldCalls(old_calls))
-    signed = ask("%d investors, %d refused. Saved replies: %d in %s, and %d from the 8 Dec runs in "
-                 "%s. Budget $%.2f is the cap for this run (going over by $5 or less is fine). "
-                 "Bell: %s. Sign? (yes/no)"
-                 % (len(investors), len(refused), store.count(), store.folder,
-                    len(store.old.reply_file), old_calls, budget,
-                    datetime.fromtimestamp(bell).astimezone()))
-    if signed.strip().lower() != "yes":
-        say("Not signed: nothing was called.")
-        return None
+    signature = {"budget": float(budget), "bell": float(bell), "code": fingerprint()}
+    if signed_before(out, signature):            # the run was started again: it carries on
+        say("Signed before (%s): budget $%.2f, the same bell and code. The run carries on."
+            % (os.path.join(out, "signed.json"), budget))
+    else:
+        signed = ask("%d investors, %d refused. Saved replies: %d in %s, and %d from the 8 Dec runs in "
+                     "%s. Budget $%.2f is the cap for this run (going over by $5 or less is fine). "
+                     "Bell: %s. Sign? (yes/no)"
+                     % (len(investors), len(refused), store.count(), store.folder,
+                        len(store.old.reply_file), old_calls, budget,
+                        datetime.fromtimestamp(bell).astimezone()))
+        if signed.strip().lower() != "yes":
+            say("Not signed: nothing was called.")
+            return None
+        sign(out, signature)
+    ask = remembered(ask, os.path.join(out, "answers.jsonl"), say)
 
     log_lock = threading.Lock()
 
@@ -97,10 +164,16 @@ def run(investors_file, budget, bell, out, calls, ask=ask_on_terminal, monid=Non
         with log_lock, open(os.path.join(out, "log.jsonl"), "a", encoding="utf-8") as f:
             f.write(json.dumps(dict(facts, event=event), ensure_ascii=False) + "\n")
 
-    spend = Budget(budget)
-    client = Client(store, spend, Stops(ask), bell, monid or Monid(), now, log, sleep)
+    spent_file = os.path.join(out, "spent.jsonl")
+
+    def charged(charge):                         # every real charge, so a restart knows the spend
+        with open(spent_file, "a", encoding="utf-8") as f:
+            f.write(json.dumps(charge) + "\n")
+
+    spend = Budget(budget, sum(c for c in lines_of(spent_file) if isinstance(c, (int, float))), charged)
+    client = Client(store, spend, Stops(log, CONTINUE_BY_DEFAULT), bell, monid or Monid(), now, log, sleep)
     tasks = AgentTasks(out, say, sleep, agents_hook)
-    code = {"at start": fingerprint(), "asked about": None}
+    code = {"at start": signature["code"], "asked about": None}
     code_lock = threading.Lock()                 # every investor looks between its own steps
 
     def between_steps():
@@ -124,42 +197,75 @@ def run(investors_file, budget, bell, out, calls, ask=ask_on_terminal, monid=Non
                 "The engine code changed during this run. Applying it now restarts the whole run on "
                 "the new code: the budget is signed again, the spend counts from $0 and the saved "
                 "replies are reused. Lost: the budget signature and this run's spend count ($%.2f "
-                "spent), the name approvals and wealth and fame exclusions "
-                "given so far (%d names approved, asked again), and the call-type stop counts. Not "
+                "spent), the answers given so far, the %d names approved by default so far "
+                "(listed and approved by default again), and the call-type stop counts. Not "
                 "lost: %s, and every saved reply and agent verdict file is kept "
                 "and reused. Type Approve to apply it now; anything else applies it next run."
                 % (spent, engine.approved, "the %d calls in flight (after the restart Monid is "
-                   "asked for each one's reply by its run id; one with no run id yet asks you for "
-                   "Resend)" % calls_out if calls_out else "no call is in flight"))
+                   "asked for each one's reply by its run id; one with no run id yet is not sent "
+                   "again)" % calls_out if calls_out else "no call is in flight"))
             if answer.strip() != "Approve":
                 return
 
-    engine = Engine(client, store, LinkIndex(), tasks, ask, log, sleep, between_steps, terminal, say)
-    people = engine.run(investors)                                            # steps 2-8
+    engine = Engine(client, store, LinkIndex(), tasks, log, sleep, between_steps, say)
+    engine.run(investors)                                                     # steps 2-8
+    between_steps()
+    people = engine.deep_search()                                             # step 8b
     between_steps()
     kept, removed = output.final_check(people, tasks, store)                  # step 9
     dropped = engine.dropped + [
-        {"investor": p["investor"], "name": p["name"],
-         "reason": p["removed"] + ("; " + p["link_note"] if p.get("link_note") else "")}
+        output.dropped_row(p, p["removed"] + ("; " + p["link_note"] if p.get("link_note") else ""))
         for p in removed]
-    for p in [p for p in kept if output.missing_part(p)]:                     # step 10
+    for p in [p for p in kept if p.get("source_part", "engine") == "engine" and output.missing_part(p)]:   # step 10
         kept.remove(p)
-        dropped.append({"investor": p["investor"], "name": p["name"],
-                        "reason": "the outreach template cannot be filled: " + output.missing_part(p)})
+        dropped.append(output.dropped_row(
+            p, "the outreach template cannot be filled: " + output.missing_part(p)))
+    passed, failed = output.az_check(kept, tasks, store)                      # the final A-Z check
+    warm, extras, duplicates = output.route(passed)
+    dropped += [output.dropped_row(p, p["removed"]) for p in failed + duplicates]
+    stopped = engine.errors()
+    for s in stopped:
+        say("investor %s stopped by an error: %s" % (s["investor"], s["error"]))
+    dropped += [output.error_row(s) for s in stopped]
     over = spend.spent - spend.cap
-    final = ask("%d warm paths for %d investors; %d rows dropped (listed in the Dropped sheet); "
-                "%d links removed by the deep check; %d investors with no profile; %d calls sent "
-                "again on your Resend. Spent $%.2f of $%.2f (overspend of $5 or less: %s). "
-                "Write the final file? (yes/no)"
-                % (len(kept), len({p["investor"] for p in kept}), len(dropped),
-                   sum(1 for p in kept if p.get("link_removed")), len(engine.no_profile), client.resent, spend.spent, spend.cap, "TRUE" if over <= 5 else "FALSE"))
+    final = ask("%d warm paths and %d extras (no link) for %d investors; %d rows dropped (listed in "
+                "the Dropped sheet); %d links removed by the deep check; %d investors with no "
+                "profile; %d investors stopped by an error (listed in the Dropped sheet); %d calls "
+                "sent again after Monid's record showed no charge. Spent $%.2f of $%.2f (overspend "
+                "of $5 or less: %s). Write the final file? (yes/no)"
+                % (len(warm), len(extras), len({p["investor"] for p in warm + extras}), len(dropped),
+                   sum(1 for p in warm + extras if p.get("link_removed")), len(engine.no_profile),
+                   len(stopped), client.resent, spend.spent, spend.cap, "TRUE" if over <= 5 else "FALSE"))
     if final.strip().lower() != "yes":
         say("Final gate not passed: no file written.")
         return None
     path = os.path.join(out, "warm_paths.xlsx")
-    output.write_sheet(path, kept, dropped)                                    # steps 10, 11
+    output.write_sheet(path, warm, extras, dropped)                            # step 11
     say("Final file: " + path)
     return path
+
+
+RESTART_PAUSE = 5        # seconds between the death of the run's process and its restart
+
+
+def start_run(arguments):
+    """Start the run as its own process and wait for it; its exit code (0: it finished)."""
+    return subprocess.call([sys.executable, "-m", "wpe3", "run"] + list(arguments))
+
+
+def supervise(arguments, bell, start=start_run, now=time.time, sleep=time.sleep, say=print):
+    """Start the run; when its process dies without finishing, start it again with the same
+    arguments, after a pause, until the run finishes or the bell rings. The bell stays the one
+    given. Returns the last exit code."""
+    while True:
+        code = start(arguments)
+        if code == 0:
+            return 0
+        if now() >= bell:
+            say("The run's process died (exit code %s) and the bell has rung: not started again." % code)
+            return code
+        say("The run's process died (exit code %s) without finishing: starting it again." % code)
+        sleep(RESTART_PAUSE)
 
 
 def bell_time(text):
@@ -171,16 +277,21 @@ def bell_time(text):
 
 
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
     parser = argparse.ArgumentParser(prog="python -m wpe3")
-    command = parser.add_subparsers(dest="command", required=True).add_parser("run")
-    command.add_argument("--investors", required=True)
-    command.add_argument("--budget", required=True, type=float)
-    command.add_argument("--bell", required=True, type=bell_time)
-    command.add_argument("--out", required=True)
-    command.add_argument("--calls", required=True)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name in ("run", "supervise"):
+        command = commands.add_parser(name)
+        command.add_argument("--investors", required=True)
+        command.add_argument("--budget", required=True, type=float)
+        command.add_argument("--bell", required=True, type=bell_time)
+        command.add_argument("--out", required=True)
+        command.add_argument("--calls", required=True)
     args = parser.parse_args(argv)
     if not os.environ.get("MONID_API_KEY"):
         sys.exit("MONID_API_KEY is not set.")
+    if args.command == "supervise":
+        sys.exit(supervise(argv[1:], args.bell))
     run(args.investors, args.budget, args.bell, args.out, args.calls)
 
 

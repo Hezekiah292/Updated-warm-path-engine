@@ -21,27 +21,43 @@ def canonical(slug):
     return "https://www.linkedin.com/in/" + slug
 
 
+def canonical_of(text):
+    """The canonical form of the LinkedIn profile link in a text, or None."""
+    m = LINK.search(text or "")
+    return canonical(_slug(m)) if m else None
+
+
+def links_in(text):
+    """Every LinkedIn profile link in a text, canonical and lower case."""
+    return {canonical(_slug(m)).lower() for m in LINK.finditer(text or "")}
+
+
 # ---- step 5 ------------------------------------------------------------------------------
 
 class LinkIndex:
     """Every LinkedIn link in the saved replies, with the text around it."""
 
     def __init__(self):
-        self.entries = []            # (slug, slug without accents, text within NEAR of the link)
+        self.entries = []            # (slug, slug without accents, text within NEAR, reply key)
         self.lock = threading.Lock()
 
-    def add(self, reply_text):
+    def add(self, reply_text, key=""):
         found = []
         for m in LINK.finditer(reply_text):
             slug = _slug(m)
             around = reply_text[max(0, m.start() - NEAR):m.end() + NEAR]
-            found.append((slug, norm(slug), " ".join(norm(around).split())))
+            found.append((slug, norm(slug), " ".join(norm(around).split()), key))
         with self.lock:
             self.entries += found
 
     def links_for(self, name):
-        """The links that count for this person: the slug contains the first and last name,
-        and the full name is within about 300 characters of the link in the same reply."""
+        """The links that count for this person."""
+        return [link for link, _ in self.links_with_reply(name)]
+
+    def links_with_reply(self, name):
+        """(link, the key of the first reply it was read in) for the links that count for this
+        person: the slug contains the first and last name, and the full name is within about
+        300 characters of the link in the same reply."""
         parts = [re.sub(r"[^a-z]", "", w) for w in words(name)]
         first, last, full = parts[0], parts[-1], " ".join(norm(name).split())
         if not first or not last:
@@ -49,15 +65,19 @@ class LinkIndex:
         with self.lock:
             entries = list(self.entries)
         found = {}                   # the same link in two replies is one link
-        for slug, bare, around in entries:
+        for slug, bare, around, key in entries:
             if first in bare and last in bare and full in around:
-                found.setdefault(slug.lower(), canonical(slug))
+                found.setdefault(slug.lower(), (canonical(slug), key))
         return sorted(found.values())
 
     def one_link(self, name):
         """Exactly one such link means it is accepted; zero, or two or more, means None."""
-        found = self.links_for(name)
-        return found[0] if len(found) == 1 else None
+        return self.one_link_with_reply(name)[0]
+
+    def one_link_with_reply(self, name):
+        """(the one link, the key of the reply it was read in), or (None, None)."""
+        found = self.links_with_reply(name)
+        return found[0] if len(found) == 1 else (None, None)
 
 
 # ---- step 6 ------------------------------------------------------------------------------

@@ -6,7 +6,7 @@ import time
 import unittest
 from unittest import mock
 
-from tests.fake import FakeMonid, answers
+from tests.fake import FakeMonid
 from wpe3.monid import (Budget, Client, Monid, NoCall, OldCalls, RateLimited, Refused, Stops, Store, Tool,
                         call_key, charge_of)
 
@@ -22,10 +22,25 @@ class Sends:
         self.send = lambda provider, endpoint, tool_input, on_run=None: send(provider, endpoint, tool_input)
 
 
-def client(fake, budget=100, ask=None, bell=10, now=lambda: 0, folder=None, old=None):
+def client(fake, budget=100, bell=10, now=lambda: 0, folder=None, old=None, continues=(), sleep=None):
     store = Store(folder or tempfile.mkdtemp(), old)
     monid = fake if hasattr(fake, "send") else Sends(fake)
-    return Client(store, Budget(budget), Stops(ask or answers()), bell, monid, now, sleep=SLEPT.append)
+    logged = []
+    log = lambda event, **facts: logged.append(dict(facts, event=event))
+    c = Client(store, Budget(budget), Stops(log, continues), bell, monid, now, log, sleep or SLEPT.append)
+    c.logged = logged
+    return c
+
+
+class Clock:
+    """A clock that every pause moves on, so a loop with pauses reaches the bell."""
+
+    def __init__(self):
+        self.now, self.slept = 0, []
+
+    def sleep(self, seconds):
+        self.slept.append(seconds)
+        self.now += seconds
 
 
 class SavedReplies(unittest.TestCase):
@@ -96,60 +111,97 @@ class SavedReplies(unittest.TestCase):
 
     NOT_RUN = {"run-7": {"runId": "run-7", "status": "FAILED", "output": None, "cost": {"value": 0}}}
 
-    def test_a_run_that_was_not_charged_is_never_sent_again_by_the_engine_itself(self):
+    def test_a_run_monids_record_shows_was_not_charged_is_sent_again_with_no_question(self):
         folder = tempfile.mkdtemp()
         self.out_with_no_reply(folder)
-        fake, ask = FakeMonid([("/paid", "", {"x": 2})], records=self.NOT_RUN), answers()
-        with self.assertRaises(NoCall):
-            client(fake, folder=folder, ask=ask).call(PAID, {"body": {}})
-        self.assertEqual((fake.asked_records, fake.sent), (["run-7"], []))
-        self.assertIn("Monid's record of run run-7 says FAILED and no charge. Type Resend", ask.asked[0])
-
-    def test_only_the_users_resend_sends_it_again(self):
-        folder = tempfile.mkdtemp()
-        self.out_with_no_reply(folder)
-        for answer in ("yes", "resend", "Approve"):
-            fake = FakeMonid([("/paid", "", {"x": 2})], records=self.NOT_RUN)
-            with self.assertRaises(NoCall):
-                client(fake, folder=folder, ask=answers(Resend=answer)).call(PAID, {"body": {}})
-            self.assertEqual(fake.sent, [])
-        logged = []
-        c = client(fake, folder=folder, ask=answers(Resend="Resend"))
-        c.log = lambda event, **facts: logged.append(event)
+        fake = FakeMonid([("/paid", "", {"x": 2})], records=self.NOT_RUN)
+        c = client(fake, folder=folder)
         reply = c.call(PAID, {"body": {}})
         self.assertEqual((reply.output, reply.sent, len(fake.sent), c.resent), ({"x": 2}, True, 1, 1))
-        self.assertEqual(logged, ["sent again on the user's Resend"])
+        self.assertEqual(fake.asked_records, ["run-7"])
+        self.assertEqual(c.logged, [{"event": "sent again: Monid's record shows no charge", "tool": "apify:/paid",
+                                     "run": "run-7", "status": "FAILED"}])
 
-    def test_sent_before_with_no_run_id_waits_for_the_users_resend(self):
+    def test_a_charged_run_or_one_whose_record_states_no_charge_is_never_sent_again(self):
+        for record in ({"runId": "run-7", "status": "FAILED", "output": None, "cost": {"value": 1.0}},
+                       {"runId": "run-7", "status": "FAILED", "output": None}):
+            folder = tempfile.mkdtemp()
+            self.out_with_no_reply(folder)
+            fake = FakeMonid([("/paid", "", {"x": 2})], records={"run-7": record})
+            c = client(fake, folder=folder)
+            with self.assertRaises(NoCall) as why:
+                c.call(PAID, {"body": {}})
+            self.assertIn("not sent again", str(why.exception))
+            self.assertEqual((fake.sent, c.resent), ([], 0))
+            self.assertFalse(os.path.exists(c.store.path(call_key(PAID, {"body": {}}))))   # not a saved reply
+
+    def test_sent_before_with_no_run_id_is_never_sent_again(self):
         folder = tempfile.mkdtemp()
         with self.assertRaises(NoCall):
             client(lambda provider, endpoint, tool_input: 1 / 0, folder=folder).call(PAID, {"body": {}})
-        fake, ask = FakeMonid([("/paid", "", {"x": 3})]), answers()
-        with self.assertRaises(NoCall):                  # the next run: still not sent on its own
-            client(fake, folder=folder, ask=ask).call(PAID, {"body": {}})
-        self.assertEqual((fake.sent, fake.asked_records), ([], []))
-        self.assertIn("Monid gave no run id, so Monid cannot be asked about it", ask.asked[0])
-        c = client(fake, folder=folder, ask=answers(Resend="Resend"))
-        self.assertEqual((c.call(PAID, {"body": {}}).output, len(fake.sent), c.resent), ({"x": 3}, 1, 1))
+        fake = FakeMonid([("/paid", "", {"x": 3})])
+        c = client(fake, folder=folder)
+        with self.assertRaises(NoCall) as why:           # the next run: no run id, so not sent again
+            c.call(PAID, {"body": {}})
+        self.assertIn("no run id: not sent again", str(why.exception))
+        self.assertEqual((fake.sent, fake.asked_records, c.resent), ([], [], 0))
 
-    def test_a_call_with_no_reply_is_asked_about_at_once_and_resent_only_on_resend(self):
+    def test_a_call_with_no_reply_and_no_run_id_is_not_sent_again_in_the_same_call(self):
         tries = []
 
         def send(provider, endpoint, tool_input):
             tries.append(1)
-            if len(tries) == 1:
-                raise OSError("connection lost")
-            return {"runId": "r2", "status": "COMPLETED", "output": {"x": 4}, "cost": {"value": 1.0}}
-        c = client(send, ask=answers(Resend="Resend"))
-        reply = c.call(PAID, {"body": {}})
-        self.assertEqual((reply.output, len(tries), c.resent, c.budget.spent, c.budget.held), ({"x": 4}, 2, 1, 1.0, 0))
-        tries.clear()
-        c = client(send, ask=answers())
+            raise OSError("connection lost")
+        c = client(send)
         with self.assertRaises(NoCall):
             c.call(PAID, {"body": {}})
-        self.assertEqual((len(tries), c.budget.held), (1, 0))
+        self.assertEqual((len(tries), c.resent, c.budget.held), (1, 0, 0))
 
-    def test_while_monid_gives_no_record_the_engine_keeps_asking_monid(self):
+    class LostReplies(FakeMonid):
+        """Every send gets its run id and then loses its reply, `lost` times."""
+
+        def __init__(self, lost, record, **more):
+            super().__init__(**more)
+            self.lost, self.record_given = lost, record
+
+        def send(self, provider, endpoint, tool_input, on_run=lambda run_id: None):
+            if len(self.sent) < self.lost:
+                self.sent.append((endpoint, tool_input))
+                on_run("r%d" % len(self.sent))
+                raise OSError("connection lost")
+            return super().send(provider, endpoint, tool_input, on_run)
+
+        def record(self, run_id):
+            self.asked_records.append(run_id)
+            return dict(self.record_given, runId=run_id)
+
+    def test_a_call_with_no_reply_is_sent_again_only_when_its_record_shows_no_charge(self):
+        not_charged = {"status": "FAILED", "output": None, "cost": {"value": 0}}
+        fake = self.LostReplies(1, not_charged, routes=[("/paid", "", {"x": 4})], charges={"/paid": 1.0})
+        del SLEPT[:]
+        c = client(fake)
+        reply = c.call(PAID, {"body": {}})
+        self.assertEqual((reply.output, len(fake.sent), c.resent, c.budget.spent, c.budget.held),
+                         ({"x": 4}, 2, 1, 1.0, 0))
+        self.assertEqual((fake.asked_records, SLEPT), (["r1"], [2]))      # a pause before it is sent again
+        charged = {"status": "FAILED", "output": None, "cost": {"value": 0.5}}
+        fake = self.LostReplies(1, charged, routes=[("/paid", "", {"x": 4})])
+        c = client(fake)
+        with self.assertRaises(NoCall):
+            c.call(PAID, {"body": {}})
+        self.assertEqual((len(fake.sent), c.resent, c.budget.held), (1, 0, 0))
+        self.assertEqual(c.budget.spent, 0.5)            # the charge Monid's record shows is counted
+
+    def test_sending_again_pauses_each_time_and_stops_at_the_bell(self):
+        not_charged = {"status": "FAILED", "output": None, "cost": {"value": 0}}
+        fake, clock = self.LostReplies(10 ** 9, not_charged), Clock()
+        c = client(fake, bell=10, now=lambda: clock.now, sleep=clock.sleep)
+        with self.assertRaises(NoCall) as why:
+            c.call(PAID, {"body": {}})
+        self.assertIn("bell", str(why.exception))
+        self.assertEqual((len(fake.sent), clock.slept, c.budget.held), (5, [2] * 5, 0))
+
+    def test_while_monid_gives_no_record_the_engine_keeps_asking_monid_with_a_pause_and_no_question(self):
         folder = tempfile.mkdtemp()
         self.out_with_no_reply(folder)
 
@@ -159,20 +211,34 @@ class SavedReplies(unittest.TestCase):
                 if len(self.asked_records) < 4:
                     raise TimeoutError()
                 return {"runId": run_id, "status": "COMPLETED", "output": {"x": 6}, "cost": {"value": 1.0}}
-        fake, ask = Slow(), answers()
+        fake = Slow()
         del SLEPT[:]
-        self.assertEqual(client(fake, folder=folder, ask=ask).call(PAID, {"body": {}}).output, {"x": 6})
+        c = client(fake, folder=folder)
+        self.assertEqual(c.call(PAID, {"body": {}}).output, {"x": 6})
         self.assertEqual(SLEPT, [2, 2, 2])               # a pause before each new ask, never a tight loop
-        self.assertEqual((len(fake.asked_records), len(ask.asked), fake.sent), (4, 3, []))
-        self.assertIn("anything else keeps asking Monid", ask.asked[0])
+        self.assertEqual((len(fake.asked_records), fake.sent), (4, []))
+        self.assertEqual([e["event"] for e in c.logged], ["Monid has not given the final record yet"])   # once
 
-    def test_the_user_can_stop_the_asking_with_resend(self):
+    def test_asking_monid_for_the_record_stops_at_the_bell_and_the_call_is_not_made(self):
         folder = tempfile.mkdtemp()
         self.out_with_no_reply(folder)
-        fake = FakeMonid([("/paid", "", {"x": 7})])      # asking for run-7 fails
-        ask = answers(**{"keeps asking": "Resend", "leaves it unsent": "Resend"})
-        self.assertEqual(client(fake, folder=folder, ask=ask).call(PAID, {"body": {}}).output, {"x": 7})
-        self.assertEqual((fake.asked_records, len(fake.sent), len(ask.asked)), (["run-7"], 1, 2))
+        fake, clock = FakeMonid([("/paid", "", {"x": 7})]), Clock()      # asking for run-7 fails every time
+        c = client(fake, folder=folder, bell=10, now=lambda: clock.now, sleep=clock.sleep)
+        with self.assertRaises(NoCall) as why:
+            c.call(PAID, {"body": {}})
+        self.assertIn("no record of run run-7 before the bell", str(why.exception))
+        self.assertEqual((len(fake.asked_records), clock.slept, fake.sent, c.resent), (6, [2] * 5, [], 0))
+        self.assertEqual(c.logged[-1]["event"], "no record before the bell")
+
+    def test_a_reply_that_is_not_completed_is_not_saved_as_a_reusable_reply(self):
+        failed = lambda provider, endpoint, tool_input: {"runId": "r1", "status": "FAILED", "output": None,
+                                                         "cost": {"value": 0.25}}
+        c = client(failed)
+        with self.assertRaises(NoCall) as why:
+            c.call(PAID, {"body": {}})
+        self.assertIn("FAILED: not saved", str(why.exception))
+        self.assertFalse(os.path.exists(c.store.path(call_key(PAID, {"body": {}}))))
+        self.assertEqual((c.store.count(), c.budget.spent, c.budget.held), (0, 0.25, 0))
 
     def test_a_rate_limited_call_was_not_run_and_is_not_charged(self):
         fake = FakeMonid(rate_limited=[("/paid", "a")], charges={"/paid": 1.0})
@@ -192,7 +258,7 @@ class BudgetRule(unittest.TestCase):
 
     def test_a_reply_that_states_no_charge_is_not_a_known_0(self):
         logged = []
-        c = client(lambda provider, endpoint, tool_input: {"output": 1})
+        c = client(lambda provider, endpoint, tool_input: {"status": "COMPLETED", "output": 1})
         c.log = lambda event, **facts: logged.append(event)
         c.call(PAID, {"body": {}})
         self.assertEqual((c.budget.spent, c.budget.reserve_for(PAID)), (0, 1.0))
@@ -201,7 +267,7 @@ class BudgetRule(unittest.TestCase):
     def test_money_held_for_calls_still_out_never_refuses_a_call(self):
         def slow(provider, endpoint, tool_input):
             time.sleep(0.02)
-            return {"output": 1, "cost": {"value": 0.1}}
+            return {"status": "COMPLETED", "output": 1, "cost": {"value": 0.1}}
         c = client(slow, budget=2)                       # the listed price holds $1 a call
         made = []
 
@@ -264,7 +330,7 @@ class BudgetRule(unittest.TestCase):
 
         def slow(provider, endpoint, tool_input):
             held.append(c.budget.held)
-            return {"output": None}
+            return {"status": "COMPLETED", "output": None}
         c.monid = Sends(slow)
         c.call(PAID, {"body": {}})
         self.assertEqual((held, c.budget.held), ([1.0], 0))
@@ -311,13 +377,15 @@ class OldSavedReplies(unittest.TestCase):
         self.assertEqual((reply.output, fake.asked_records, fake.sent), ({"old": 2}, ["old-2"], []))
 
     def test_an_8_dec_reply_that_is_not_completed_is_not_reused_monid_is_asked(self):
-        fake = FakeMonid([("/paid", "d", {"new": 4})],
-                         records={"old-4": {"runId": "old-4", "status": "REFUSED", "output": None, "cost": {"value": 0}}})
-        with self.assertRaises(NoCall):                  # Monid says it did not run: the user decides
+        charged = {"old-4": {"runId": "old-4", "status": "REFUSED", "output": None, "cost": {"value": 0.04}}}
+        fake = FakeMonid([("/paid", "d", {"new": 4})], records=charged)
+        with self.assertRaises(NoCall):                  # Monid charged for it: not sent again
             client(fake, old=OldCalls(self.old)).call(PAID, {"body": {"q": "d"}})
         self.assertEqual((fake.sent, fake.asked_records), ([], ["old-4"]))
-        reply = client(fake, old=OldCalls(self.old), ask=answers(Resend="Resend")).call(PAID, {"body": {"q": "d"}})
-        self.assertEqual((reply.output, reply.sent), ({"new": 4}, True))
+        fake = FakeMonid([("/paid", "d", {"new": 4})],   # Monid's record shows no charge: sent again
+                         records={"old-4": {"runId": "old-4", "status": "REFUSED", "output": None, "cost": {"value": 0}}})
+        reply = client(fake, old=OldCalls(self.old)).call(PAID, {"body": {"q": "d"}})
+        self.assertEqual((reply.output, reply.sent, fake.asked_records), ({"new": 4}, True, ["old-4"]))
 
     def test_a_call_the_8_dec_runs_never_sent_is_sent(self):
         fake = FakeMonid([("/paid", "c", {"new": 3})])
@@ -398,11 +466,11 @@ class MonidOverHttps(unittest.TestCase):
             posts.append(method)
             done = posts.count("GET") > 700
             return {"runId": "r1", "status": "COMPLETED" if done else "RUNNING", "output": 9}
-        ask = answers()
-        c = client(Monid(request, sleep=lambda s: None), ask=ask)
-        self.assertEqual(c.call(PAID, {"body": {}}).output, 9)
-        self.assertEqual((posts.count("POST"), len(ask.asked)), (1, 1))
-        self.assertIn("Monid has not given the final record of run r1", ask.asked[0])
+        c = client(Monid(request, sleep=lambda s: None))
+        reply = c.call(PAID, {"body": {}})
+        self.assertEqual((reply.output, reply.sent, posts.count("POST"), c.resent), (9, True, 1, 0))
+        self.assertEqual(c.logged[1], {"event": "Monid has not given the final record yet", "tool": "apify:/paid",
+                                       "run": "r1", "why": "TimeoutError"})
 
     def test_the_real_transport_goes_to_api_monid_ai_with_the_key_from_the_environment(self):
         import inspect
@@ -424,36 +492,41 @@ class Bell(unittest.TestCase):
         self.assertEqual(c.call(PAID, {"body": {"q": "a"}}).output, {"x": 1})   # saved replies still read
 
 
-    def test_a_call_that_waited_for_an_answer_past_the_bell_is_not_sent(self):
+    def test_a_call_that_waited_for_its_money_past_the_bell_is_not_sent(self):
         clock = [0]
-
-        def slow_answer(question):
-            clock[0] = 10                                # the bell rings while the user answers
-            return "Approve"
         fake = FakeMonid()
-        c = client(fake, ask=slow_answer, bell=10, now=lambda: clock[0])
-        for _ in range(20):
-            c.stops.count(PAID, 0)
+        c = client(fake, bell=10, now=lambda: clock[0])
+        hold = c.budget.hold
+
+        def slow_hold(tool):
+            held = hold(tool)
+            clock[0] = 10                                # the bell rings while the call waits
+            return held
+        c.budget.hold = slow_hold
         with self.assertRaises(NoCall):
             c.call(PAID, {"body": {}})
         self.assertEqual((fake.sent, c.budget.held), ([], 0))
 
 
 class CallTypeStop(unittest.TestCase):
-    def stops(self, **answer):
-        ask = answers(**answer)
-        return Stops(ask), ask
+    """Nobody is asked: a tool that continues by default goes on, every other tool stops."""
 
-    def test_stops_at_20_calls_with_0_names(self):
-        stops, ask = self.stops()
+    def stops(self, *continues):
+        logged = []
+        return Stops(lambda event, **facts: logged.append(dict(facts, event=event)),
+                     ["%s:%s" % (t.provider, t.endpoint) for t in continues]), logged
+
+    def test_stops_at_20_calls_with_0_names_silently_and_logged(self):
+        stops, logged = self.stops()
         for _ in range(19):
             stops.count(PAID, 0)
         self.assertTrue(stops.allow(PAID))
         stops.count(PAID, 0)
         self.assertFalse(stops.allow(PAID))
-        self.assertEqual(len(ask.asked), 1)
-        self.assertFalse(stops.allow(PAID))              # stays stopped, not asked again
-        self.assertEqual(len(ask.asked), 1)
+        self.assertEqual(logged, [{"event": "call type stopped", "tool": "apify:/paid",
+                                   "why": "20 calls with 0 names"}])
+        self.assertFalse(stops.allow(PAID))              # stays stopped, logged once
+        self.assertEqual(len(logged), 1)
         self.assertTrue(stops.allow(FREE))               # only that call type stops
 
     def test_repeats_are_checked_only_after_20_calls(self):
@@ -473,44 +546,36 @@ class CallTypeStop(unittest.TestCase):
         self.assertTrue(exactly.allow(PAID))
         self.assertFalse(over.allow(PAID))
 
-    def test_approve_resets_that_tools_count_to_0_and_it_continues(self):
-        stops, ask = self.stops(stopped="Approve")
+    def test_a_tool_that_continues_by_default_has_its_count_reset_to_0_and_goes_on(self):
+        stops, logged = self.stops(PAID)
         for _ in range(20):
             stops.count(PAID, 0)
         self.assertTrue(stops.allow(PAID))
         self.assertEqual(stops.counts["apify:/paid"], [0, 0, 0])
+        self.assertEqual(logged, [{"event": "call type stop approved by default", "tool": "apify:/paid",
+                                   "why": "20 calls with 0 names"}])
         for _ in range(19):
             stops.count(PAID, 0)
         self.assertTrue(stops.allow(PAID))
-        self.assertEqual(len(ask.asked), 1)
+        self.assertEqual(len(logged), 1)
         stops.count(PAID, 0)
-        self.assertTrue(stops.allow(PAID))               # asked and approved a second time
-        self.assertEqual(len(ask.asked), 2)
+        self.assertTrue(stops.allow(PAID))               # tripped and approved by default a second time
+        self.assertEqual(len(logged), 2)
+        for _ in range(20):
+            stops.count(FREE, 0)
+        self.assertFalse(stops.allow(FREE))              # not one of the tools that continue
 
-    def test_any_other_answer_leaves_the_tool_stopped(self):
-        stops, _ = self.stops(stopped="yes")
+    def test_only_the_three_named_tools_continue_by_default(self):
+        from wpe3 import engine
+        self.assertEqual(engine.CONTINUE_BY_DEFAULT, {"litescrape:/web/fetch", "anyapi:/linkedin.search_leads",
+                                                      "anyapi:/google.ai_overview_preview"})
+
+    def test_stops_has_a_log_and_asks_nobody(self):
+        stops = Stops()                                  # no log given: still nothing to call that is missing
         for _ in range(20):
             stops.count(PAID, 0)
         self.assertFalse(stops.allow(PAID))
-
-    def test_a_tool_waiting_for_its_answer_does_not_hold_up_other_tools(self):
-        asked, answer = threading.Event(), threading.Event()
-
-        def ask(question):
-            asked.set()
-            answer.wait()
-            return "Approve"
-        stops = Stops(ask)
-        for _ in range(20):
-            stops.count(PAID, 0)
-        waiting = threading.Thread(target=stops.allow, args=(PAID,))
-        waiting.start()
-        asked.wait()
-        self.assertTrue(stops.allow(FREE))               # PAID is stopped and unanswered
-        stops.count(FREE, 3)
-        answer.set()
-        waiting.join()
-        self.assertTrue(stops.allow(PAID))
+        self.assertFalse(hasattr(stops, "ask"))
 
     def test_a_stopped_call_type_sends_no_calls(self):
         fake = FakeMonid()
@@ -520,6 +585,14 @@ class CallTypeStop(unittest.TestCase):
         with self.assertRaises(NoCall):
             c.call(PAID, {"body": {}})
         self.assertEqual(fake.sent, [])
+
+    def test_a_tool_that_continues_by_default_still_sends_its_calls(self):
+        fake = FakeMonid()
+        c = client(fake, continues=["apify:/paid"])
+        for _ in range(20):
+            c.stops.count(PAID, 0)
+        self.assertTrue(c.call(PAID, {"body": {}}).sent)
+        self.assertEqual(len(fake.sent), 1)
 
 
 if __name__ == "__main__":

@@ -91,7 +91,7 @@ def _request(method, path, payload=None):
         code = body.get("errorCode")
         if error.code == 429 or code == "RATE_LIMITED":
             raise RateLimited("rate limited", wait_named(body)) from None
-        raise Refused("refused: HTTP %s %s" % (error.code, code or "")) from None
+        raise Refused("refused: HTTP %s %s" % (error.code, code or ""), error.code) from None
 
 
 def wait_named(body):
@@ -101,7 +101,16 @@ def wait_named(body):
 
 
 class Refused(NoCall):
-    """Monid answered with an error and did not run the call."""
+    """Monid answered with an error and did not run the call; `status` is the HTTP status."""
+
+    def __init__(self, message, status=0):
+        super().__init__(message)
+        self.status = status
+
+
+def completed(reply):
+    """Only a COMPLETED reply is a reply to save and reuse."""
+    return isinstance(reply, dict) and reply.get("status") == "COMPLETED"
 
 
 # ---- saved replies -----------------------------------------------------------------------
@@ -210,9 +219,10 @@ class Store:
 class Budget:
     """One total budget, signed once per run; it is the cap. No other spend stop."""
 
-    def __init__(self, cap):
+    def __init__(self, cap, spent=0.0, on_charge=None):
         self.cap = float(cap)
-        self.spent = 0.0             # real charges only
+        self.spent = float(spent)    # real charges only; a restarted run carries its spend on
+        self.on_charge = on_charge or (lambda charge: None)      # told every real charge
         self.held = 0.0              # reserved for calls that are out
         self.highest = {}            # tool -> its highest real charge so far
         self.changed = threading.Condition()
@@ -245,6 +255,8 @@ class Budget:
             self.held -= held
             if charge is not None:
                 self.spent += charge
+                if charge:
+                    self.on_charge(charge)
                 name = tool_id(tool)
                 self.highest[name] = max(self.highest.get(name, 0.0), charge)
             self.changed.notify_all()
@@ -267,13 +279,15 @@ def charge_of(reply):
 
 class Stops:
     """A call type stops at whichever comes first: more than 20% repeats (checked only after
-    20 calls), or 20 calls with 0 names. "Approve" resets that tool's count to 0."""
+    20 calls), or 20 calls with 0 names. Nobody is asked (user, 9 Dec): a tool in `continues`
+    is approved by default (its count goes back to 0 and it continues); every other tool
+    stays stopped. Both are logged."""
 
-    def __init__(self, ask):
-        self.ask = ask
+    def __init__(self, log=None, continues=()):
+        self.log = log or (lambda event, **facts: None)
+        self.continues = set(continues)      # tool ids that continue by default when stopped
         self.counts = {}             # tool -> [calls, names, repeats]
         self.stopped = set()
-        self.asking = {}             # tool -> the lock its own calls wait on while it asks
         self.lock = threading.Lock()
 
     def count(self, tool, names, repeats=0):
@@ -294,26 +308,22 @@ class Stops:
         return None
 
     def allow(self, tool):
-        """May this tool be called? A stopped tool asks the user once per stop; only that
-        tool's calls wait for the answer, every other tool goes on."""
+        """May this tool be called? Never a question."""
         name = tool_id(tool)
         with self.lock:
-            asking = self.asking.setdefault(name, threading.Lock())
-        with asking:
-            with self.lock:
-                if name in self.stopped:
-                    return False
-                why = self.reason(tool)
+            if name in self.stopped:
+                return False
+            why = self.reason(tool)
             if why is None:
                 return True
-            answer = self.ask("%s stopped: %s. Approve to reset its count and continue?"
-                              % (name, why))
-            with self.lock:
-                if answer.strip() == "Approve":
-                    self.counts[name] = [0, 0, 0]
-                    return True
+            go = name in self.continues
+            if go:
+                self.counts[name] = [0, 0, 0]
+            else:
                 self.stopped.add(name)
-                return False
+        self.log("call type stop approved by default" if go else "call type stopped",
+                 tool=name, why=why)
+        return go
 
 
 # ---- the client --------------------------------------------------------------------------
@@ -323,8 +333,7 @@ class Client:
         self.store, self.budget, self.stops = store, budget, stops
         self.bell, self.monid, self.now, self.sleep = bell, monid, now, sleep
         self.log = log or (lambda event, **facts: None)
-        self.ask = stops.ask
-        self.resent = 0              # calls sent again, each on the user's own "Resend"
+        self.resent = 0              # calls sent again: Monid's record showed no charge
         self.in_flight = {}          # key -> Event, for a call that is out right now
         self.lock = threading.Lock()
 
@@ -359,7 +368,7 @@ class Client:
     def _call(self, key, tool, tool_input):
         saved = self.store.get(key)
         if saved is None and (self.store.sent_before(key) or self.store.open_run(key)):
-            saved = self.earlier_run(key, tool, tool_input)
+            saved = self.earlier_run(key, tool, tool_input)      # None: sent again, below
         if saved is not None:
             return Reply(key, saved.get("output"), False)
         if self.now() >= self.bell:
@@ -367,70 +376,75 @@ class Client:
         if not self.stops.allow(tool):
             raise NoCall("call type stopped")
         held = self.budget.hold(tool)
-        if self.now() >= self.bell:               # the bell rang while this call waited
-            self.budget.settle(tool, held)
-            raise NoCall("bell: no new calls")
-        while True:
-            self.store.mark_sent(key)
-            try:
-                reply = self.monid.send(tool.provider, tool.endpoint, tool_input,
-                                        on_run=lambda run_id: self.store.mark_sent(key, run_id))
-            except (RateLimited, Refused):
-                self.store.unmark_sent(key)   # Monid did not run it
-                self.budget.settle(tool, held)
-                raise
-            except Exception as error:        # it went out and no reply came back
-                self.log("no reply yet", tool=tool_id(tool), why=type(error).__name__)
+        try:
+            while True:
+                if self.now() >= self.bell:       # the bell rang while this call waited
+                    raise NoCall("bell: no new calls")
+                self.store.mark_sent(key)
                 try:
-                    reply = self.earlier_run(key, tool, tool_input)
-                except NoCall:
-                    self.budget.settle(tool, held)
+                    reply = self.monid.send(tool.provider, tool.endpoint, tool_input,
+                                            on_run=lambda run_id: self.store.mark_sent(key, run_id))
+                except (RateLimited, Refused):
+                    self.store.unmark_sent(key)   # Monid did not run it
                     raise
-                if reply is None:             # the user typed Resend
-                    continue
-            break
+                except Exception as error:        # it went out and no reply came back
+                    self.log("no reply yet", tool=tool_id(tool), why=type(error).__name__)
+                    reply = self.earlier_run(key, tool, tool_input)
+                    if reply is None:             # not charged: sent again, after a pause
+                        self.sleep(POLL_SECONDS)
+                        continue
+                break
+        except NoCall as why:                     # a charge Monid's record shows is counted
+            self.budget.settle(tool, held, getattr(why, "charge", None))
+            raise
         charge = charge_of(reply)
         if charge is None:
             self.log("reply states no charge", tool=tool_id(tool))
         self.budget.settle(tool, held, charge)
+        if not completed(reply):                  # not a reply to reuse: it is not saved
+            raise NoCall("Monid's reply says %s: not saved" % reply.get("status"))
         self.store.save(key, tool, tool_input, reply)
         return Reply(key, reply.get("output"), True)
 
     def earlier_run(self, key, tool, tool_input):
-        """A call that went out and has no saved reply. Every call must return, and the engine
-        never sends a call again on its own: with a run id it keeps asking Monid for the run's
-        record; a finished or charged run's reply is used. Only the user's "Resend" on the
-        terminal allows a re-send: then None. Any other answer and the call stays unsent."""
+        """A call that went out and has no saved reply. Nobody is asked (user, 9 Dec). With a
+        run id, Monid is asked for the run's record: a COMPLETED record is the reply; a record
+        that is not COMPLETED and shows a charge of 0 means the call is sent again (None).
+        With no run id, with a charge, or with no record before the bell, the call is not
+        sent again: NoCall."""
         run_id = self.store.open_run(key)
-        if run_id:
-            record = self.record_of(run_id, tool)
-            if record is not None and (record.get("status") == "COMPLETED" or charge_of(record)):
-                self.store.save(key, tool, tool_input, record)
-                return record
-            state = ("you stopped the asking" if record is None else
-                     "Monid's record of run %s says %s and no charge" % (run_id, record.get("status")))
-        else:
-            state = "Monid gave no run id, so Monid cannot be asked about it"
-        answer = self.ask("A %s call was sent and has no reply: %s. Type Resend to send it again; "
-                          "anything else leaves it unsent." % (tool_id(tool), state))
-        if answer.strip() != "Resend":
-            raise NoCall("sent before with no reply; not sent again")
+        if not run_id:
+            raise NoCall("sent before with no reply and no run id: not sent again")
+        record = self.record_of(run_id, tool)
+        if record is None:
+            raise NoCall("Monid gave no record of run %s before the bell: not sent again" % run_id)
+        if completed(record):
+            self.store.save(key, tool, tool_input, record)
+            return record
+        if charge_of(record) != 0:                # a charge, or a record that states none
+            why = NoCall("Monid's record of run %s says %s and a charge of %s: not sent again"
+                         % (run_id, record.get("status"), charge_of(record)))
+            why.charge = charge_of(record)
+            raise why
         with self.lock:
             self.resent += 1
-        self.log("sent again on the user's Resend", tool=tool_id(tool), why=state)
+        self.log("sent again: Monid's record shows no charge", tool=tool_id(tool), run=run_id,
+                 status=record.get("status"))
         return None
 
     def record_of(self, run_id, tool):
-        """Keep asking Monid for the run's record. Each time Monid gives none, the user is told
-        and may type Resend (then None); any other answer keeps asking Monid, after a pause."""
+        """Keep asking Monid for the run's record, with a pause before each new ask, until
+        the bell: then None."""
+        told = False
         while True:
             try:
                 return self.monid.record(run_id)
             except Exception as error:
-                answer = self.ask(
-                    "Monid has not given the final record of run %s (%s) yet: %s. Type Resend to "
-                    "stop asking and send the call again; anything else keeps asking Monid."
-                    % (run_id, tool_id(tool), type(error).__name__))
-                if answer.strip() == "Resend":
+                if not told:
+                    self.log("Monid has not given the final record yet", tool=tool_id(tool),
+                             run=run_id, why=type(error).__name__)
+                    told = True
+                if self.now() >= self.bell:
+                    self.log("no record before the bell", tool=tool_id(tool), run=run_id)
                     return None
                 self.sleep(POLL_SECONDS)
